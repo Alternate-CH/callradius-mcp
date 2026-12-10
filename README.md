@@ -6,7 +6,7 @@
 
 When an AI coding assistant needs to change a function, it usually runs `grep` and reads 8–10 entire files just to figure out what might break. `callradius-mcp` replaces that guesswork with exact dependency traversal and **token-budgeted context packing**, cutting token usage by **86.8%** while running in milliseconds.
 
-[assets/Benchmark.png]
+![Benchmark](assets/Benchmark.png)
 
 ---
 
