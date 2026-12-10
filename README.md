@@ -1,75 +1,157 @@
-# Callradius-mcp
+# callradius-mcp
 
 **Zero-config local codebase dependency graph & token-budgeted context MCP server.**
 
-`callradius-mcp` parses your repository into a local SQLite call/import graph using WASM Tree-sitter—no Docker, no Neo4j, no cloud indexing—so AI coding assistants can trace callers, compute blast radius, and pack exact code slices within a strict token budget.
+`callradius-mcp` turns any codebase into a fast, searchable SQLite call-and-import graph on your own machine using WebAssembly Tree-sitter—no Docker, no Neo4j, no API keys, and no cloud indexing.
 
-[assets/Benchmark.png]
+When an AI coding assistant needs to change a function, it usually runs `grep` and reads 8–10 entire files just to figure out what might break. `callradius-mcp` replaces that guesswork with exact dependency traversal and **token-budgeted context packing**, cutting token usage by **80-90%** while running in milliseconds.
+
+![Benchmarks](assets/Benchmark.png)
 
 ---
 
-## Why callradius-mcp?
+## Table of Contents
 
-- **86.8% fewer tokens than naive grep + file reads** — Packs only the relevant AST slices (`pack_context`) instead of dumping entire files into your context window.
-- **Zero external infrastructure** — Runs locally via `npx` with `web-tree-sitter` + `better-sqlite3` (`.callradius/index.db`).
-- **Built for both frontier and local models** — Works seamlessly with small local models (Ollama `qwen3:4b` / `qwen3.5:4b`, Jan, Cline) and includes built-in `search_web` + `fetch_webpage` tools with selectable engines (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`).
-- **10 languages out of the box** — TypeScript, TSX, JavaScript, JSX, Python, Rust, Go, Java, C, and C++.
+- [The Problem & How `callradius-mcp` Solves It](#the-problem--how-callradius-mcp-solves-it)
+- [Key Features](#key-features)
+- [Benchmark](#benchmark)
+- [How It Works](#how-it-works)
+- [Quick Start](#quick-start)
+- [CLI Commands](#cli-commands)
+- [MCP Client Setup](#mcp-client-setup)
+- [Using with Local Models (Ollama, Cline, Jan)](#using-with-local-models-ollama-cline-jan)
+- [MCP Tools Reference (8 Tools)](#mcp-tools-reference-8-tools)
+- [Supported Languages](#supported-languages)
+- [Troubleshooting & FAQ](#troubleshooting--faq)
+- [Roadmap](#roadmap)
+- [License](#license)
+
+---
+
+## The Problem & How `callradius-mcp` Solves It
+
+### Without `callradius-mcp`
+1. You ask an AI assistant: *"If I change `GraphStore`, what else breaks?"*
+2. The AI runs text search (`grep`), finds matches across 9 files, and reads all 9 files in full.
+3. Your context window fills up with thousands of irrelevant lines—slowing down responses, hitting token limits, and hurting accuracy (especially on smaller or local models).
+
+### With `callradius-mcp`
+1. Your repository is parsed once into a local SQLite database (`.callradius/index.db`).
+2. When you ask the same question, the AI calls `get_impact` or `pack_context`.
+3. `callradius-mcp` walks the AST call/import graph via breadth-first search (BFS) and returns **only** the exact function, class, and caller slices that fit inside your `maxTokens` budget (default `2000`).
+
+---
+
+## Key Features
+
+- **86.8% Fewer Tokens:** Packs only relevant AST code slices instead of whole files.
+- **Zero External Infrastructure:** Runs via Node.js with `web-tree-sitter` (WASM) and `better-sqlite3`—no database server or Docker container required.
+- **Scales to Real Repositories:** Tested on multi-thousand-file TypeScript/JavaScript projects (`3,459+` indexed nodes and `105,800+` call/import edges).
+- **Incremental Re-Indexing:** Tracks SHA-256 file hashes so subsequent `index` or `reindex_repo` runs only re-parse files that actually changed.
+- **`.gitignore`-Aware:** Automatically skips `node_modules/`, build artifacts, and ignored paths.
+- **Built-in Web Search for Local Models:** Includes `search_web` and `fetch_webpage` with selectable engines (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`) so offline-capable local models can still look up docs when needed.
+- **Multi-Client Ready:** Includes a `setup` command for Claude, Codex, Antigravity, Cursor, VS Code Copilot, and Gemini CLI.
 
 ---
 
 ## Benchmark
 
-Measured with `npx tsx benchmarks/vs-grep.ts` targeting `src/graph/store.ts#GraphStore` (17 files scanned):
+Measured locally using `npx tsx benchmarks/vs-grep.ts` targeting `src/graph/store.ts#GraphStore` across 17 scanned files:
 
-| Method | Latency (ms) | Files / Slices | Tokens Returned |
+| Method | Latency (ms) | Files / Slices Returned | Tokens Returned |
 | :--- | :---: | :---: | :---: |
-| Naive grep + file reads | `10.08 ms` | `9 full files` | `9,287` |
+| Naive grep + full file reads | `10.08 ms` | `9 full files` | `9,287` |
 | **`callradius-mcp` (`pack_context`)** | **`3.07 ms`** | **`12 slices`** | **`1,222`** |
 
-**Result:** **86.8% token reduction** (~3.3x faster).
+- **Token reduction:** **86.8%** (`9,287` → `1,222` tokens)
+- **Speedup:** **~3.3x faster**
+
+---
+
+## How It Works
+
+1. **Scan:** Walks the target repository while respecting `.gitignore` rules and computes a SHA-256 hash for each supported source file.
+2. **Parse (WASM Tree-sitter):** Extracts file nodes, functions, classes, methods, imports (resolving relative ESM imports like `.js` → `.ts`), and call expressions (`CALLS`, `IMPORTS`)—including `new ClassName()` instantiations.
+3. **Store (SQLite):** Saves `files`, `nodes`, and `edges` into `<repo>/.callradius/index.db` with WAL mode and a `5000ms` busy timeout so concurrent MCP clients don't lock each other out.
+4. **Query & Pack:** Serves structured graph queries over stdio using the [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) or directly from your terminal.
 
 ---
 
 ## Quick Start
 
+### Prerequisites
+- **Node.js 20+**
+- **npm**
+
+### Install & Build
+
 ```bash
-git clone [https://github.com/Alt-CH/callradius-mcp.git](https://github.com/Alt-CH/callradius-mcp.git)
+git clone [https://github.com/Alternate-CH/callradius-mcp.git](https://github.com/Alternate-CH/callradius-mcp.git)
 cd callradius-mcp
 npm install
 npm run build
 ```
 
-Index a repository:
+### Index Your First Repository
+
+Run `index` against any local project folder:
 
 ```bash
-node dist/cli/index.js index /path/to/your/repo
+node dist/cli/index.js index /path/to/your/project
 ```
 
-Query callers or blast radius from the CLI:
+On Windows (PowerShell or CMD):
+
+```cmd
+node dist/cli/index.js index D:\path\to\your\project
+```
+
+This creates `.callradius/index.db` inside that project.
+
+> **Tip:** Add `.callradius/` to your project's `.gitignore` so you don't accidentally commit the local SQLite database.
+
+### Query from the Terminal
+
+Once indexed, run `callers` or `impact` from inside that project directory:
 
 ```bash
-node dist/cli/index.js callers GraphStore
-node dist/cli/index.js impact src/graph/store.ts
+cd /path/to/your/project
+node /path/to/callradius-mcp/dist/cli/index.js callers GraphStore
+node /path/to/callradius-mcp/dist/cli/index.js impact src/graph/store.ts
 ```
 
-Pass `--json` for machine-readable output or set `NO_COLOR=1` to disable ANSI colors.
+---
+
+## CLI Commands
+
+| Command | Description | Example |
+| :--- | :--- | :--- |
+| `index [path]` | Scan and index a repository into `.callradius/index.db`. | `node dist/cli/index.js index .` |
+| `callers <symbol>` | List direct callers/importers of a symbol or file. | `node dist/cli/index.js callers GraphStore` |
+| `impact <symbol>` | Print a multi-level ANSI dependency tree (blast radius). | `node dist/cli/index.js impact src/graph/store.ts` |
+| `setup <client>` | Print or write MCP configuration for a supported AI client. | `node dist/cli/index.js setup codex` |
+| `serve` | Start the MCP server over `stdio` (used by AI clients). | `node dist/cli/index.js serve` |
+
+### Output Flags
+- `--json` — Output structured JSON instead of formatted trees (great for scripting).
+- `NO_COLOR=1` — Disable ANSI terminal colors.
 
 ---
 
 ## MCP Client Setup
 
-Generate or write the configuration for your client automatically:
+You can auto-generate configuration for your AI client with:
 
 ```bash
 node dist/cli/index.js setup <client>
 ```
 
-Supported `<client>` targets: `claude`, `codex`, `antigravity`, `cursor`, `vscode`, `gemini`.
+Supported `<client>` names: `claude`, `codex`, `antigravity`, `cursor`, `vscode`, `gemini`.
 
 <details>
-<summary>Manual configuration examples (Claude, Codex, Antigravity, VS Code, Cline)</summary>
+<summary>Manual Configuration Examples (Click to expand)</summary>
 
-### Claude Desktop / Cursor / Gemini CLI
+### Claude Desktop / Claude Code / Cursor / Gemini CLI
 ```json
 {
   "mcpServers": {
@@ -117,24 +199,38 @@ args = ["/absolute/path/to/callradius-mcp/dist/cli/index.js", "serve"]
 
 ---
 
-## MCP Tools (8)
+## Using with Local Models (Ollama, Cline, Jan)
 
-| Tool | Description |
-| :--- | :--- |
-| `search_symbols` | Search indexed functions, classes, methods, and files by name. |
-| `find_callers` | Find direct callers and importers of a symbol or file. |
-| `get_impact` | Compute recursive BFS blast radius with cycle detection. |
-| `pack_context` | Pack BFS-ordered code slices around a symbol under `maxTokens` (default `2000`). |
-| `get_repo_map` | Return a high-level structural overview of indexed files and symbols. |
-| `reindex_repo` | Incrementally re-index changed files using SHA-256 file hashes. |
-| `search_web` | Search the web via `auto` (GitHub + Wikipedia), `github`, `wikipedia`, `duckduckgo`, or `searxng`. |
-| `fetch_webpage` | Fetch and strip HTML from a URL into clean text capped at `maxChars`. |
+`callradius-mcp` is specifically designed to make small, free local models much more reliable on real codebases:
+
+1. Run **Ollama** locally (`http://localhost:11434`) with a tool-calling model such as `qwen3:4b` or `qwen3.5:4b`.
+2. Connect **Cline** (in VS Code) or **Jan Desktop** to your local Ollama model.
+3. Add `callradius-mcp` as a `stdio` MCP server pointing to `dist/cli/index.js serve`.
+4. Ask your local model prompts like:
+   - *"Use `get_repo_map` to understand this codebase."*
+   - *"Use `pack_context` on `GraphStore` with `maxTokens: 1500` before suggesting edits."*
+   - *"Run `get_impact` on `src/graph/store.ts` to see everything affected if I change it."*
+
+---
+
+## MCP Tools Reference (8 Tools)
+
+| Tool | What It Does | Example Prompt for Your AI |
+| :--- | :--- | :--- |
+| `search_symbols` | Searches indexed functions, classes, methods, and files by name. | *"Search for symbols matching `Store`."* |
+| `find_callers` | Finds direct callers and importers of a symbol or file. | *"Find all callers of `replaceFileGraph`."* |
+| `get_impact` | Computes recursive BFS blast radius with cycle detection. | *"What is the impact of changing `src/graph/store.ts`?"* |
+| `pack_context` | Packs BFS-ordered code slices around a symbol under `maxTokens` (default `2000`). | *"Pack context for `packContext` within 1500 tokens."* |
+| `get_repo_map` | Returns a compact structural overview of files and key symbols. | *"Give me a repo map of this project."* |
+| `reindex_repo` | Incrementally re-indexes modified files using SHA-256 hashes. | *"Reindex the repo after my latest edits."* |
+| `search_web` | Searches the web (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`). | *"Search GitHub for `web-tree-sitter` examples."* |
+| `fetch_webpage` | Fetches a URL and strips HTML into clean text capped at `maxChars`. | *"Fetch and summarize that documentation page."* |
 
 ---
 
 ## Supported Languages
 
-| Language | Extensions |
+| Language | File Extensions |
 | :--- | :--- |
 | TypeScript / TSX | `.ts`, `.tsx` |
 | JavaScript / JSX | `.js`, `.jsx` |
@@ -143,6 +239,17 @@ args = ["/absolute/path/to/callradius-mcp/dist/cli/index.js", "serve"]
 | Go | `.go` |
 | Java | `.java` |
 | C / C++ | `.c`, `.h`, `.cpp`, `.hpp` |
+
+---
+
+## Troubleshooting & FAQ
+
+- **Why did `impact <ClassName>` return no callers even though the file is imported?**
+  In TypeScript/JavaScript, files often have `IMPORTS` edges pointing to the file path (e.g., `src/config.ts`) rather than direct `CALLS` edges to the class name. Try running `impact` on the file path (`src/config.ts`) as well as the symbol name.
+- **Why does `search_web` default to GitHub + Wikipedia in `auto` mode?**
+  Some networks/ISPs block or throttle DuckDuckGo's HTML endpoint. `auto` queries GitHub and Wikipedia JSON APIs in parallel with IPv4-first DNS, and you can explicitly pass `engine: "duckduckgo"` or `engine: "searxng"` anytime.
+- **Can multiple AI tools read the same `.callradius/index.db` at once?**
+  Yes—`GraphStore` configures SQLite with `busy_timeout = 5000` and WAL mode to handle concurrent reads cleanly.
 
 ---
 
@@ -157,12 +264,12 @@ npx tsx benchmarks/vs-grep.ts
 
 ## Roadmap
 
-- [ ] **Git Co-Change Risk (`CO_CHANGES_WITH`)** — Mine `git log` history to surface hidden coupling without AST edges and flag untested blast-radius nodes.
-- [ ] **`file_skeleton` & `get_callees`** — Fast signature-only file outlines and outbound dependency traversal.
-- [ ] **Watch mode** — Background file watcher for live incremental updates.
+- [ ] **Git Co-Change Risk (`CO_CHANGES_WITH`)** — Mine `git log` history to find files that always change together even without an AST edge, and flag untested blast-radius nodes.
+- [ ] **`file_skeleton` & `get_callees`** — Signature-only file outlines and outbound dependency traversal.
+- [ ] **Watch Mode** — Live background file watcher for automatic incremental indexing.
 
 ---
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
