@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 import { indexRepository } from "../indexer/parser.js";
 import { Command } from "commander";
 import { resolve } from "node:path";

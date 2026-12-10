@@ -1,13 +1,16 @@
 {
   "name": "callradius-mcp",
   "version": "0.1.0",
+  "mcpName": "io.github.Alternate-CH/callradius-mcp",
   "description": "Local-first codebase dependency graph CLI and MCP server",
   "type": "module",
-  "bin": {
-    "callradius-mcp": "./dist/cli/index.js"
-  },
+  "bin": { "callradius-mcp": "./dist/cli/index.js" },
+  "files": ["dist"],
+  "repository": { "type": "git", "url": "git+https://github.com/Alternate-CH/callradius-mcp.git" },
+  "keywords": ["mcp", "mcp-server", "code-graph", "tree-sitter", "ai-coding", "ollama"],
   "scripts": {
     "build": "tsc",
+    "prepublishOnly": "npm run build && npm test",
     "dev": "tsx src/cli/index.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
@@ -27,8 +30,6 @@
     "typescript": "^5.7.0",
     "vitest": "^2.1.0"
   },
-  "engines": {
-    "node": ">=20.0.0"
-  },
+  "engines": { "node": ">=20.0.0" },
   "license": "MIT"
 }

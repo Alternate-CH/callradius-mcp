@@ -2,4 +2,6 @@ node_modules/
 dist/
 .repograph/
 .callradius/
-*.db*
+*.db
+*.db-wal
+*.db-shm
