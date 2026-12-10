@@ -5,6 +5,7 @@
 `callradius-mcp` parses your repository into a local SQLite call/import graph using WASM Tree-sitter—no Docker, no Neo4j, no cloud indexing—so AI coding assistants can trace callers, compute blast radius, and pack exact code slices within a strict token budget.
 
 [assets/Benchmark.png]
+
 ---
 
 ## Why callradius-mcp?
