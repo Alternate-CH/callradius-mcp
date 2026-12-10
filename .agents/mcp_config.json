@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "callradius": {
+      "command": "C:\\Program Files\\nodejs\\node.exe",
+      "args": [
+        "D:\\callradius-mcp\\dist\\cli\\index.js",
+        "serve",
+        "--cwd",
+        "D:\\callradius-mcp"
+      ]
+    }
+  }
+}

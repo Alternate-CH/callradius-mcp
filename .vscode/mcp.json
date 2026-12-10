@@ -1,0 +1,9 @@
+{
+  "servers": {
+    "callradius-mcp": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["dist/cli/index.js", "serve", "--cwd", "${workspaceFolder}"]
+    }
+  }
+}

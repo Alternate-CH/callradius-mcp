@@ -1,0 +1,99 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import type { GraphStore } from "./store.js";
+import { collectImpact } from "../mcp/server.js";
+
+export interface PackOptions {
+  maxTokens?: number;
+  maxDepth?: number;
+  snippetLines?: number;
+}
+
+export interface PackedContextResult {
+  text: string;
+  usedTokens: number;
+  maxTokens: number;
+  included: number;
+  omitted: number;
+}
+
+function estimateTokens(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+function parseNodeLocation(nodeId: string): { filePath: string; symbol?: string } {
+  const hashIdx = nodeId.indexOf("#");
+  if (hashIdx === -1) return { filePath: nodeId };
+  return {
+    filePath: nodeId.slice(0, hashIdx),
+    symbol: nodeId.slice(hashIdx + 1),
+  };
+}
+
+function readSnippet(repoRoot: string, filePath: string, line: number, radius: number): string {
+  try {
+    const lines = readFileSync(resolve(repoRoot, filePath), "utf8").split(/\r?\n/);
+    const start = Math.max(0, line - 2);
+    const end = Math.min(lines.length, line + radius);
+    return lines
+      .slice(start, end)
+      .map((content, idx) => `${start + idx + 1}: ${content}`)
+      .join("\n");
+  } catch {
+    return "// [file unavailable]";
+  }
+}
+
+export function packContext(
+  repoRoot: string,
+  store: GraphStore,
+  targetId: string,
+  options: PackOptions = {}
+): PackedContextResult {
+  const maxTokens = options.maxTokens ?? 2000;
+  const maxDepth = options.maxDepth ?? 2;
+  const radius = options.snippetLines ?? 6;
+
+  const hits = collectImpact(store, targetId, maxDepth).sort((a, b) => a.depth - b.depth);
+  const seen = new Set<string>();
+
+  const header = `# Context Pack for \`${targetId}\` (budget: ${maxTokens} tokens)\n`;
+  let usedTokens = estimateTokens(header);
+  const sections: string[] = [header];
+  let included = 0;
+  let omitted = 0;
+
+  for (const hit of hits) {
+    const { filePath } = parseNodeLocation(hit.caller);
+    const dedupeKey = `${filePath}:${hit.line}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const snippet = readSnippet(repoRoot, filePath, hit.line, radius);
+    const block =
+      `\n## ${hit.caller} (hop ${hit.depth}, ${hit.type} -> ${hit.target})\n` +
+      `\`\`\`\n${snippet}\n\`\`\`\n`;
+    const blockTokens = estimateTokens(block);
+
+    if (usedTokens + blockTokens > maxTokens) {
+      omitted++;
+      continue;
+    }
+
+    sections.push(block);
+    usedTokens += blockTokens;
+    included++;
+  }
+
+  if (omitted > 0) {
+    sections.push(`\n_${omitted} lower-priority call sites omitted to stay within ${maxTokens} tokens._\n`);
+  }
+
+  return {
+    text: sections.join(""),
+    usedTokens,
+    maxTokens,
+    included,
+    omitted,
+  };
+}
