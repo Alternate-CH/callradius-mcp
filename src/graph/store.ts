@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-export type NodeKind = "file" | "function" | "class" | "interface" | "variable";
+export type NodeKind = "file" | "function" | "class" | "interface" | "variable" | "method";
 export type EdgeType = "IMPORTS" | "CALLS" | "EXTENDS";
 
 export interface GraphNode {
@@ -76,17 +76,25 @@ constructor(dbPath: string) {
     return row?.hash;
   }
 
+  getAllFilePaths(): string[] {
+    const rows = this.db.prepare("SELECT path FROM files").all() as { path: string }[];
+    return rows.map((r) => r.path);
+  }
+
   replaceFileGraph(
     filePath: string,
     hash: string,
     nodes: GraphNode[],
-    edges: GraphEdge[]
+    edges: GraphEdge[],
   ): void {
     const insertFile = this.db.prepare(`
       INSERT INTO files (path, hash, updated_at)
       VALUES (?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at
     `);
+    const deleteIncomingEdges = this.db.prepare(
+      "DELETE FROM edges WHERE target_id IN (SELECT id FROM nodes WHERE file_path = ?)"
+    );
     const deleteNodes = this.db.prepare("DELETE FROM nodes WHERE file_path = ?");
     const insertNode = this.db.prepare(`
       INSERT OR IGNORE INTO nodes (id, file_path, symbol, kind, line, exported)
@@ -99,6 +107,7 @@ constructor(dbPath: string) {
 
     const tx = this.db.transaction(() => {
       insertFile.run(filePath, hash, Date.now());
+      deleteIncomingEdges.run(filePath);
       deleteNodes.run(filePath);
       for (const n of nodes) {
         insertNode.run(n.id, n.filePath, n.symbol, n.kind, n.line, n.exported ? 1 : 0);
@@ -155,7 +164,14 @@ constructor(dbPath: string) {
   }
 
   removeFile(filePath: string): void {
-    this.db.prepare("DELETE FROM files WHERE path = ?").run(filePath);
+    const tx = this.db.transaction(() => {
+      this.db
+        .prepare("DELETE FROM edges WHERE target_id IN (SELECT id FROM nodes WHERE file_path = ?)")
+        .run(filePath);
+      this.db.prepare("DELETE FROM nodes WHERE file_path = ?").run(filePath);
+      this.db.prepare("DELETE FROM files WHERE path = ?").run(filePath);
+    });
+    tx();
   }
 
   close(): void {

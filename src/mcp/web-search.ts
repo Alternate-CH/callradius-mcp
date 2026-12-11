@@ -1,4 +1,6 @@
 import dns from "node:dns";
+import { lookup } from "node:dns/promises";
+import net from "node:net";
 
 dns.setDefaultResultOrder("ipv4first");
 
@@ -133,15 +135,98 @@ export async function searchWeb(
   if (combined.length === 0) throw new Error("All search providers returned no results.");
   return combined.slice(0, limit);
 }
+function isPrivateOrReservedIp(ip: string): boolean {
+  const normalized = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split(".").map(Number);
+    const a = parts[0] ?? 0;
+    const b = parts[1] ?? 0;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  const lower = normalized.toLowerCase();
+  return (
+    lower === "::" ||
+    lower === "::1" ||
+    lower.startsWith("fc") ||
+    lower.startsWith("fd") ||
+    lower.startsWith("fe80:")
+  );
+}
+
+async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Blocked non-HTTP(S) protocol: ${parsed.protocol}`);
+  }
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
+  if (hostname === "localhost" || hostname.endsWith(".local")) {
+    throw new Error(`Blocked private/local hostname: ${hostname}`);
+  }
+  if (net.isIP(hostname)) {
+    if (isPrivateOrReservedIp(hostname)) {
+      throw new Error(`Blocked private/reserved IP: ${hostname}`);
+    }
+    return parsed;
+  }
+  const records = await lookup(hostname, { all: true });
+  if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
+    throw new Error(`Blocked private/reserved DNS target for ${hostname}`);
+  }
+  return parsed;
+}
 
 export async function fetchWebPage(url: string, maxChars = 4000): Promise<string> {
-  const res = await fetch(url, {
-    headers: BROWSER_HEADERS,
-    signal: AbortSignal.timeout(12_000),
-  });
-  if (!res.ok) throw new Error(`Failed to fetch ${url}: ${res.status}`);
+  const MAX_BYTES = 1_048_576;
+  let currentUrl = await assertPublicHttpUrl(url);
+  let res: Response | undefined;
 
-  const html = await res.text();
+  for (let hop = 0; hop < 4; hop++) {
+    res = await fetch(currentUrl.toString(), {
+      redirect: "manual",
+      signal: AbortSignal.timeout(10_000),
+      headers: { "User-Agent": "callradius-mcp/0.1" },
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers.get("location");
+      if (!location) throw new Error(`Redirect (${res.status}) missing Location header`);
+      currentUrl = await assertPublicHttpUrl(new URL(location, currentUrl).toString());
+      continue;
+    }
+    break;
+  }
+
+  if (!res || !res.ok) {
+    throw new Error(`HTTP ${res?.status ?? "error"} fetching ${currentUrl.toString()}`);
+  }
+
+  const contentLength = Number(res.headers.get("content-length") ?? "0");
+  if (contentLength > MAX_BYTES) {
+    throw new Error(`Response too large (${contentLength} bytes > ${MAX_BYTES})`);
+  }
+
+  const reader = res.body?.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  if (reader) {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_BYTES) {
+          await reader.cancel();
+          throw new Error(`Response too large (> ${MAX_BYTES} bytes)`);
+        }
+        chunks.push(value);
+      }
+    }
+  }
+  const html = Buffer.concat(chunks).toString("utf8");
   const text = html
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")

@@ -47,4 +47,32 @@ describe("indexRepository", () => {
 
     store.close();
   });
+
+  it("extracts class methods, inheritance, and arrow functions", async () => {
+    const repo = makeTempRepo();
+    writeFileSync(
+      join(repo, "src", "classes.ts"),
+      `class Base {}\nexport class Derived extends Base {\n  run() { helper(); }\n}\nexport const handler = () => helper();\nfunction helper() {}\n`
+    );
+
+    const store = new GraphStore(join(repo, ".callradius", "index.db"));
+    expect(await indexRepository(repo, store)).toEqual({ indexed: 1, skipped: 0 });
+
+    const baseCallers = store.findCallers("src/classes.ts#Base");
+    const runNodes = store.searchSymbols("run").map((node) => ({ id: node.id, kind: node.kind }));
+    const handlerNodes = store.searchSymbols("handler").map((node) => ({ id: node.id, kind: node.kind }));
+    store.close();
+
+    expect(baseCallers).toContainEqual({
+      sourceId: "src/classes.ts#Derived",
+      type: "EXTENDS",
+      line: 2,
+    });
+    expect(runNodes).toEqual([
+      { id: "src/classes.ts#Derived.run", kind: "method" },
+    ]);
+    expect(handlerNodes).toEqual([
+      { id: "src/classes.ts#handler", kind: "function" },
+    ]);
+  });
 });

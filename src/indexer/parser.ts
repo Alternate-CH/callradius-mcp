@@ -34,6 +34,11 @@ export async function indexRepository(
 
   const files = scanRepository(repoRoot);
   const knownFiles = new Set(files.map((f) => f.relPath));
+  for (const indexedPath of store.getAllFilePaths()) {
+  if (!knownFiles.has(indexedPath)) {
+    store.removeFile(indexedPath);
+  }
+}
   let indexed = 0;
   let skipped = 0;
 

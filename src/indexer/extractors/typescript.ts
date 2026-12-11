@@ -91,12 +91,25 @@ export function extractTypeScriptGraph(
     return importedSymbols.get(name) ?? localSymbols.get(name) ?? name;
   }
 
+  function isExported(node: Parser.SyntaxNode): boolean {
+    let parent = node.parent;
+    while (parent) {
+      if (parent.type === "export_statement") return true;
+      parent = parent.parent;
+    }
+    return false;
+  }
+
   // Pass 2: Walk AST to emit declaration nodes and resolved CALLS edges
-  function walk(node: Parser.SyntaxNode, currentScope: string): void {
+  function walk(node: Parser.SyntaxNode, currentScope: string, currentClass?: string): void {
     const line = node.startPosition.row + 1;
 
     if (node.type === "function_declaration" || node.type === "class_declaration") {
-      const nameNode = node.childForFieldName("name");
+      const nameNode =
+        node.childForFieldName("name") ??
+        node.namedChildren.find((child) =>
+          child.type === "identifier" || child.type === "type_identifier"
+        );
       if (nameNode) {
         const symbol = nameNode.text;
         const id = `${relPath}#${symbol}`;
@@ -104,9 +117,68 @@ export function extractTypeScriptGraph(
         const kind = node.type === "class_declaration" ? "class" : "function";
         nodes.push({ id, filePath: relPath, symbol, kind, line, exported });
 
-        for (const child of node.namedChildren) {
-          walk(child, id);
+        if (node.type === "class_declaration") {
+          for (const child of node.namedChildren) {
+            if (child.type === "class_heritage") {
+              const extendsClause = child.namedChildren.find((c) => c.type === "extends_clause");
+              const baseNode = extendsClause?.namedChildren[0];
+              if (baseNode?.text) {
+                edges.push({
+                  sourceId: id,
+                  targetId: resolveSymbol(baseNode.text),
+                  type: "EXTENDS",
+                  line: baseNode.startPosition.row + 1,
+                });
+              }
+            }
+          }
         }
+
+        for (const child of node.namedChildren) {
+          walk(child, id, node.type === "class_declaration" ? symbol : currentClass);
+        }
+        return;
+      }
+    }
+
+    if (node.type === "method_definition") {
+      const methodName = node.childForFieldName("name")?.text;
+      if (methodName) {
+        const symbolName = currentClass ? `${currentClass}.${methodName}` : methodName;
+        const methodId = `${relPath}#${symbolName}`;
+        nodes.push({
+          id: methodId,
+          filePath: relPath,
+          symbol: symbolName,
+          kind: "method",
+          line,
+          exported: false,
+        });
+        for (const child of node.namedChildren) {
+          walk(child, methodId, currentClass);
+        }
+        return;
+      }
+    }
+
+    if (node.type === "variable_declarator") {
+      const varName = node.childForFieldName("name")?.text;
+      const valueNode = node.childForFieldName("value");
+      if (
+        varName &&
+        valueNode &&
+        (valueNode.type === "arrow_function" || valueNode.type === "function_expression")
+      ) {
+        const fnId = `${relPath}#${varName}`;
+        nodes.push({
+          id: fnId,
+          filePath: relPath,
+          symbol: varName,
+          kind: "function",
+          line,
+          exported: isExported(node),
+        });
+        walk(valueNode, fnId, currentClass);
         return;
       }
     }
@@ -136,7 +208,7 @@ export function extractTypeScriptGraph(
     }
 
     for (const child of node.namedChildren) {
-      walk(child, currentScope);
+      walk(child, currentScope, currentClass);
     }
   }
 

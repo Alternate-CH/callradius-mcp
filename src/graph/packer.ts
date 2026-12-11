@@ -57,12 +57,40 @@ export function packContext(
   const hits = collectImpact(store, targetId, maxDepth).sort((a, b) => a.depth - b.depth);
   const seen = new Set<string>();
 
-  const header = `# Context Pack for \`${targetId}\` (budget: ${maxTokens} tokens)\n`;
+  const header = `# Context Pack for \`${targetId}\` (budget: ~${maxTokens} est. tokens, chars/4)\n`;
   let usedTokens = estimateTokens(header);
   const sections: string[] = [header];
   let included = 0;
   let omitted = 0;
 
+  // 1. Pack the target symbol's own implementation first
+  const targetMatches = store
+    .searchSymbols(targetId)
+    .filter((n) => n.id === targetId || n.symbol === targetId);
+
+  for (const target of targetMatches.slice(0, 2)) {
+    const { filePath } = parseNodeLocation(target.id);
+    const dedupeKey = `${filePath}:${target.line}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+
+    const snippet = readSnippet(repoRoot, filePath, target.line, Math.max(radius * 2, 16));
+    const block =
+      `\n## [Target] ${target.id} (${target.kind}, line ${target.line})\n` +
+      `\`\`\`\n${snippet}\n\`\`\`\n`;
+    const blockTokens = estimateTokens(block);
+
+    if (usedTokens + blockTokens > maxTokens) {
+      omitted++;
+      continue;
+    }
+
+    sections.push(block);
+    usedTokens += blockTokens;
+    included++;
+  }
+
+  // 2. Pack callers / importers by BFS hop order
   for (const hit of hits) {
     const { filePath } = parseNodeLocation(hit.caller);
     const dedupeKey = `${filePath}:${hit.line}`;
@@ -86,7 +114,9 @@ export function packContext(
   }
 
   if (omitted > 0) {
-    sections.push(`\n_${omitted} lower-priority call sites omitted to stay within ${maxTokens} tokens._\n`);
+    const footer = `\n_${omitted} lower-priority call sites omitted to stay within ~${maxTokens} est. tokens._\n`;
+    sections.push(footer);
+    usedTokens += estimateTokens(footer);
   }
 
   return {

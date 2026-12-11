@@ -11,9 +11,10 @@ const program = new Command();
 program
   .command("index")
   .description("Index the repository into .callradius/index.db")
+  .argument("[targetPath]", "Repository root path")
   .option("-c, --cwd <path>", "Repository root", ".")
-  .action(async (opts: { cwd: string }) => {
-    const root = resolve(opts.cwd);
+  .action(async (targetPath: string | undefined, opts: { cwd: string }) => {
+    const root = resolve(targetPath ?? opts.cwd);
     const store = new GraphStore(resolve(root, ".callradius", "index.db"));
     const stats = await indexRepository(root, store);
     console.log(`Indexed ${stats.indexed} files (skipped ${stats.skipped} unchanged).`);
