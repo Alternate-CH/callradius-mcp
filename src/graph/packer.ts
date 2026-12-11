@@ -113,8 +113,8 @@ export function packContext(
     included++;
   }
 
-  if (omitted > 0) {
-    const footer = `\n_${omitted} lower-priority call sites omitted to stay within ~${maxTokens} est. tokens._\n`;
+if (omitted > 0) {
+    const footer = `\n[WARNING: Context truncated — ${omitted} lower-priority call sites omitted to stay within ~${maxTokens} est. tokens. Increase maxTokens or maxDepth to inspect more. Warn the user about this.]\n`;
     sections.push(footer);
     usedTokens += estimateTokens(footer);
   }

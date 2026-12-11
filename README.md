@@ -238,15 +238,17 @@ args = ["/absolute/path/to/callradius-mcp/dist/cli/index.js", "serve"]
 
 ## Supported Languages
 
-| Language | File Extensions |
-| :--- | :--- |
-| TypeScript / TSX | `.ts`, `.tsx` |
-| JavaScript / JSX | `.js`, `.jsx` |
-| Python | `.py` |
-| Rust | `.rs` |
-| Go | `.go` |
-| Java | `.java` |
-| C / C++ | `.c`, `.h`, `.cpp`, `.hpp` |
+| Language | File Extensions | AST Confidence |
+| :--- | :--- | :--- |
+| TypeScript / TSX | `.ts`, `.tsx` | **High** (functions, classes, methods, arrow functions, imports, `extends`) |
+| JavaScript / JSX | `.js`, `.jsx` | **High** |
+| Python | `.py` | **High** |
+| Rust / Go / Java | `.rs`, `.go`, `.java` | **Medium** (proc-macros / reflection not expanded) |
+| C / C++ | `.c`, `.h`, `.cpp`, `.hpp` | **Medium** (preprocessor macros are not expanded) |
+
+### Current Limitations
+- **Name-based method resolution:** Calls like `obj.validate()` are matched by method/symbol name rather than full compiler type inference, so identically named methods across classes can appear together.
+- **Static AST only:** Dynamic `require()`, reflection, and C/Rust macros are not resolved at runtime.
 
 ---
 
@@ -281,3 +283,5 @@ npx tsx benchmarks/vs-grep.ts
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+Made with love -- Alternate_2010
