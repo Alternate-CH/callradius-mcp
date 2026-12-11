@@ -30,15 +30,23 @@ When an AI coding assistant needs to change a function, it usually runs `grep` a
 
 ## The Problem & How `callradius-mcp` Solves It
 
-### Without `callradius-mcp`
-1. You ask an AI assistant: *"If I change `GraphStore`, what else breaks?"*
-2. The AI runs text search (`grep`), finds matches across 9 files, and reads all 9 files in full.
-3. Your context window fills up with thousands of irrelevant lines—slowing down responses, hitting token limits, and hurting accuracy (especially on smaller or local models).
+### What Happens Without `callradius-mcp`
+If you use AI coding assistants (Cline, Cursor, Claude Code, Copilot, or local Ollama models) on anything larger than a toy script, you've hit these four walls:
 
-### With `callradius-mcp`
-1. Your repository is parsed once into a local SQLite database (`.callradius/index.db`).
-2. When you ask the same question, the AI calls `get_impact` or `pack_context`.
-3. `callradius-mcp` walks the AST call/import graph via breadth-first search (BFS) and returns **only** the exact function, class, and caller slices that fit inside your `maxTokens` budget (default `2000`).
+1. **"Fix one function, break three files you forgot existed."**  
+   You ask the AI to change a function signature or return type. Because it only sees the file you have open, it misses callers in other modules—and your app crashes at runtime two steps later.
+2. **`grep` drowns the AI in false positives.**  
+   Searching for common names like `Config`, `validate`, `init`, or `handleRequest` matches comments, logs, tests, and unrelated classes. The AI burns 10+ tool calls opening the wrong files just to find where a function is *actually* called.
+3. **Context windows bloat (and local models choke).**  
+   Reading 9 full files to answer one dependency question dumps **9,000+ tokens** of unrelated code into the prompt. On paid APIs, you hit rate limits and burn money; on free local models like Ollama `qwen3:4b`, the prompt overflows, latency spikes, and the model starts hallucinating or forgetting your instructions.
+4. **Existing code-graph tools are overkill.**  
+   Most dependency-graph tools require Docker containers, Neo4j databases, or uploading private code to a cloud indexer—too much setup when you just want to code locally.
+
+### How `callradius-mcp` Fixes It
+1. **One-time local parse:** `callradius-mcp` indexes your repo into a single local SQLite file (`.callradius/index.db`) using WASM Tree-sitter—no Docker, no cloud, no extra servers.
+2. **Real AST edges, not text matches:** It tracks actual `CALLS` and `IMPORTS` relationships (including relative ESM imports and `new ClassName()` instantiations), ignoring comments and dead text matches.
+3. **Token-budgeted context packing (`pack_context`):** Instead of dumping 9 whole files, it walks the call graph via BFS and packs **only** the exact function/class slices needed, capped to your `maxTokens` budget (cutting `9,287` tokens down to `1,222` in our benchmark).
+4. **Instant blast-radius checks (`get_impact`):** Before editing a core file or shared helper, your AI sees every downstream caller that could break—in **~3 ms**.
 
 ---
 
