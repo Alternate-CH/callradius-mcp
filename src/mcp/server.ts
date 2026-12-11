@@ -62,6 +62,13 @@ export async function startMcpServer(repoRoot: string): Promise<void> {
     { capabilities: { tools: {}, logging: {} } }
   );
 
+  server.oninitialized = () => {
+    void server.sendLoggingMessage({
+      level: "info",
+      data: `Successfully connected callradius-mcp (repo: ${repoRoot})`,
+    });
+  };
+
   server.setRequestHandler(ListToolsRequestSchema, async () => ({
     tools: [
       {
@@ -285,10 +292,6 @@ export async function startMcpServer(repoRoot: string): Promise<void> {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  await server.sendLoggingMessage({
-    level: "info",
-    data: `Successfully connected callradius-mcp (repo: ${repoRoot})`,
-  });
 
   process.on("SIGINT", () => {
     store.close();
