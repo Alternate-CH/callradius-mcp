@@ -100,9 +100,9 @@ constructor(dbPath: string) {
       VALUES (?, ?, ?)
       ON CONFLICT(path) DO UPDATE SET hash = excluded.hash, updated_at = excluded.updated_at
     `);
-    const deleteIncomingEdges = this.db.prepare(
-      "DELETE FROM edges WHERE target_id IN (SELECT id FROM nodes WHERE file_path = ?)"
-    );
+    // NOTE: edges INTO this file's symbols come from other (unchanged) files that will not be
+    // re-parsed, so they must survive a re-index. Only this file's own nodes are replaced;
+    // its outgoing edges go with them via ON DELETE CASCADE on edges.source_id.
     const deleteNodes = this.db.prepare("DELETE FROM nodes WHERE file_path = ?");
     const insertNode = this.db.prepare(`
       INSERT OR IGNORE INTO nodes (id, file_path, symbol, kind, line, exported)
@@ -115,7 +115,6 @@ constructor(dbPath: string) {
 
     const tx = this.db.transaction(() => {
       insertFile.run(filePath, hash, Date.now());
-      deleteIncomingEdges.run(filePath);
       deleteNodes.run(filePath);
       for (const n of nodes) {
         insertNode.run(n.id, n.filePath, n.symbol, n.kind, n.line, n.exported ? 1 : 0);

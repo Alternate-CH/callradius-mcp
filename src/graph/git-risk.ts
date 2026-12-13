@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { runGit } from "./git.js";
 
 export interface CoChangeEntry {
   filePath: string;
@@ -10,8 +10,12 @@ export interface GitRiskResult {
   filePath: string;
   totalCommits: number;
   coChanges: CoChangeEntry[];
+  skippedLargeCommits?: number;
   note?: string;
 }
+
+/** Commits touching more files than this (mass reformats, renames, vendoring) distort coupling. */
+const MAX_FILES_PER_COMMIT = 50;
 
 /**
  * Mine recent git history to find files that frequently change in the same
@@ -24,15 +28,20 @@ export function getGitCoChanges(
 ): GitRiskResult {
   const maxCommits = options.maxCommits ?? 200;
   const limit = options.limit ?? 15;
-  const normalizedTarget = filePath.replace(/\\/g, "/");
+  const normalizedTarget = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
 
   let raw: string;
   try {
-    raw = execFileSync(
-      "git",
-      ["log", "--name-only", "--pretty=format:__COMMIT__", `-n`, String(maxCommits)],
-      { cwd: repoRoot, encoding: "utf8", maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"] }
-    );
+    raw = runGit(repoRoot, [
+      "log",
+      "--relative",
+      "--name-only",
+      "--no-renames",
+      "--pretty=format:__COMMIT__",
+      "-n",
+      String(maxCommits),
+      "--",
+    ]);
   } catch {
     return {
       filePath: normalizedTarget,
@@ -43,6 +52,7 @@ export function getGitCoChanges(
   }
 
   let totalCommits = 0;
+  let skippedLargeCommits = 0;
   const counts = new Map<string, number>();
 
   for (const block of raw.split("__COMMIT__")) {
@@ -52,6 +62,10 @@ export function getGitCoChanges(
       .filter(Boolean);
 
     if (!files.includes(normalizedTarget)) continue;
+    if (files.length > MAX_FILES_PER_COMMIT) {
+      skippedLargeCommits++;
+      continue;
+    }
     totalCommits++;
 
     for (const f of new Set(files)) {
@@ -69,5 +83,10 @@ export function getGitCoChanges(
     .sort((a, b) => b.coChangeCount - a.coChangeCount || a.filePath.localeCompare(b.filePath))
     .slice(0, limit);
 
-  return { filePath: normalizedTarget, totalCommits, coChanges };
+  return {
+    filePath: normalizedTarget,
+    totalCommits,
+    coChanges,
+    ...(skippedLargeCommits > 0 ? { skippedLargeCommits } : {}),
+  };
 }

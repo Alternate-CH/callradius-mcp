@@ -37,7 +37,11 @@ describe("resolveInside", () => {
     const root = tmp();
     const outside = tmp();
     writeFileSync(join(outside, "secret.txt"), "SECRET");
-    symlinkSync(join(outside, "secret.txt"), join(root, "link.ts"));
+    try {
+      symlinkSync(join(outside, "secret.txt"), join(root, "link.ts"));
+    } catch {
+      return; // symlinks need extra privileges on some Windows setups; nothing to test there
+    }
     expect(resolveInside(root, "link.ts")).toBeNull();
   });
 });

@@ -1,6 +1,6 @@
-import { execFileSync } from "node:child_process";
 import type { GraphStore } from "./store.js";
 import { collectImpact, type ImpactHit } from "./impact.js";
+import { runGit, toLines } from "./git.js";
 
 export interface DiffImpactResult {
   baseRef: string;
@@ -12,17 +12,12 @@ export interface DiffImpactResult {
 
 const SAFE_REF = /^[a-zA-Z0-9._/~^-]+$/;
 
-function gitDiffFiles(repoRoot: string, args: string[]): string[] {
-  const out = execFileSync("git", args, {
-    cwd: repoRoot,
-    encoding: "utf8",
-    maxBuffer: 2 * 1024 * 1024,
-    stdio: ["ignore", "pipe", "ignore"],
-  });
-  return out
-    .split(/\r?\n/)
-    .map((l) => l.trim().replace(/\\/g, "/"))
-    .filter(Boolean);
+/** Changed paths, relative to repoRoot (matches how the index stores file paths). */
+function gitDiffFiles(repoRoot: string, ref: string | null): string[] {
+  const args = ["diff", "--relative", "--name-only", "--no-ext-diff", "--no-textconv"];
+  if (ref) args.push(ref);
+  args.push("--");
+  return toLines(runGit(repoRoot, args));
 }
 
 /**
@@ -43,13 +38,13 @@ export function getDiffImpact(
   let changedFiles: string[];
   try {
     if (options.baseRef) {
-      changedFiles = gitDiffFiles(repoRoot, ["diff", "--name-only", baseRef]);
+      changedFiles = gitDiffFiles(repoRoot, baseRef);
     } else {
-      // Combine unstaged + staged changes against HEAD (or working tree if no HEAD yet)
+      // Staged + unstaged changes against HEAD (or the working tree if there is no HEAD yet)
       try {
-        changedFiles = gitDiffFiles(repoRoot, ["diff", "--name-only", "HEAD"]);
+        changedFiles = gitDiffFiles(repoRoot, "HEAD");
       } catch {
-        changedFiles = gitDiffFiles(repoRoot, ["diff", "--name-only"]);
+        changedFiles = gitDiffFiles(repoRoot, null);
       }
     }
   } catch {
@@ -58,7 +53,7 @@ export function getDiffImpact(
       changedFiles: [],
       impactedCount: 0,
       impacted: [],
-      note: "Git diff unavailable (not a git repository or git not installed).",
+      note: "Git diff unavailable (not a git repository, git not installed, or unknown ref).",
     };
   }
 
