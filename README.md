@@ -57,14 +57,27 @@ If you use AI coding assistants (Cline, Cursor, Claude Code, Copilot, or local O
 - **Scales to Real Repositories:** Tested on multi-thousand-file TypeScript/JavaScript projects (`3,459+` indexed nodes and `105,800+` call/import edges).
 - **Incremental Re-Indexing:** Tracks SHA-256 file hashes so subsequent `index` or `reindex_repo` runs only re-parse files that actually changed.
 - **`.gitignore`-Aware:** Automatically skips `node_modules/`, build artifacts, and ignored paths.
-- **Built-in Web Search for Local Models:** Includes `search_web` and `fetch_webpage` with selectable engines (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`) so offline-capable local models can still look up docs when needed.
+- **Opt-in Web Search for Local Models (off by default, `--enable-web`):** Includes `search_web` and `fetch_webpage` with selectable engines (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`) so offline-capable local models can still look up docs when needed.
 - **Multi-Client Ready:** Includes a `setup` command for Claude, Codex, Antigravity, Cursor, VS Code Copilot, and Gemini CLI.
 
 ---
 
 ## Benchmark
 
-Measured locally using `npx tsx benchmarks/vs-grep.ts` targeting `src/graph/store.ts#GraphStore` across 17 scanned files:
+Measured locally using `npx tsx benchmarks/vs-grep.ts`:
+
+### 1. Real-World Backend Repo (`Bayshore_6RR_Clean`, 95 files scanned)
+Target: `src/util/ghost/ghost_history.ts#saveGhostHistory`
+
+| Method | Latency (ms) | Files / Slices Returned | Tokens Returned |
+| :--- | :---: | :---: | :---: |
+| Naive grep + full file reads | `52.14 ms` | `4 full files` | `30,972` |
+| **`callradius-mcp` (`pack_context`)** | **`36.79 ms`** | **`16 slices`** | **`2,039`** |
+
+- **Token reduction:** **93.4%** (`30,972` → `2,039` tokens)
+
+### 2. Self-Benchmark (`callradius-mcp`, 17 files scanned)
+Target: `src/graph/store.ts#GraphStore`
 
 | Method | Latency (ms) | Files / Slices Returned | Tokens Returned |
 | :--- | :---: | :---: | :---: |
@@ -94,7 +107,7 @@ Measured locally using `npx tsx benchmarks/vs-grep.ts` targeting `src/graph/stor
 ### Install & Build
 
 ```bash
-git clone [https://github.com/Alternate-CH/callradius-mcp.git](https://github.com/Alternate-CH/callradius-mcp.git)
+git clone https://github.com/Alternate-CH/callradius-mcp.git
 cd callradius-mcp
 npm install
 npm run build
@@ -116,7 +129,7 @@ node dist/cli/index.js index D:\path\to\your\project
 
 This creates `.callradius/index.db` inside that project.
 
-> **Tip:** Add `.callradius/` to your project's `.gitignore` so you don't accidentally commit the local SQLite database.
+> **Tip:** Add `.callradius/` to your project's `.gitignore` so you don't accidentally commit the local SQLite database. To GIthub
 
 ### Query from the Terminal
 
@@ -221,13 +234,19 @@ args = ["/absolute/path/to/callradius-mcp/dist/cli/index.js", "serve"]
 
 ---
 
-## MCP Tools Reference (8 Tools)
+## MCP Tools Reference (12 Tools)
+
+All graph tools automatically run a throttled **staleness guard** before querying so edits made mid-session are reflected immediately, and edges include **`confidence` (`exact` vs `heuristic`)** labels.
 
 | Tool | What It Does | Example Prompt for Your AI |
 | :--- | :--- | :--- |
 | `search_symbols` | Searches indexed functions, classes, methods, and files by name. | *"Search for symbols matching `Store`."* |
 | `find_callers` | Finds direct callers and importers of a symbol or file. | *"Find all callers of `replaceFileGraph`."* |
+| `get_callees` | Finds outbound calls and imports made by a symbol or file. | *"What does `packContext` call?"* |
+| `get_file_skeleton` | Returns a compact outline (symbols, kinds, lines, exports) of a file. | *"Give me the skeleton of `src/graph/store.ts`."* |
 | `get_impact` | Computes recursive BFS blast radius with cycle detection. | *"What is the impact of changing `src/graph/store.ts`?"* |
+| `diff_impact` | Computes the combined blast radius of uncommitted `git diff` changes. | *"What is the blast radius of my current git diff?"* |
+| `get_git_risk` | Mines `git log` for files that frequently co-change with a target file. | *"Which files usually co-change with `src/graph/store.ts`?"* |
 | `pack_context` | Packs BFS-ordered code slices around a symbol under `maxTokens` (default `2000`). | *"Pack context for `packContext` within 1500 tokens."* |
 | `get_repo_map` | Returns a compact structural overview of files and key symbols. | *"Give me a repo map of this project."* |
 | `reindex_repo` | Incrementally re-indexes modified files using SHA-256 hashes. | *"Reindex the repo after my latest edits."* |
@@ -274,11 +293,23 @@ npx tsx benchmarks/vs-grep.ts
 
 ## Roadmap
 
-- [ ] **Git Co-Change Risk (`CO_CHANGES_WITH`)** — Mine `git log` history to find files that always change together even without an AST edge, and flag untested blast-radius nodes.
-- [ ] **`file_skeleton` & `get_callees`** — Signature-only file outlines and outbound dependency traversal.
+- [x] **Git Co-Change Risk (`get_git_risk`)** — Mine `git log` history to find files that always change together even without an AST edge.
+- [x] **`get_file_skeleton` & `get_callees`** — Signature-only file outlines and outbound dependency traversal.
+- [x] **`diff_impact` & Staleness Guard** — Blast radius of uncommitted `git diff` changes and automatic incremental refresh on query.
 - [ ] **Watch Mode** — Live background file watcher for automatic incremental indexing.
 
 ---
+
+## Security
+
+- **Local only:** indexing and queries never leave your machine. No telemetry.
+- **Web tools are opt-in.** `search_web` and `fetch_webpage` are disabled unless you start the server with `--enable-web` (or set `CALLRADIUS_ENABLE_WEB=1`). `setup <client> --enable-web` writes the flag into the generated config.
+- **SSRF protection:** `fetch_webpage` blocks private, loopback, link-local and reserved addresses (IPv4 and IPv6), validates the resolved IP at connection time (no DNS rebinding), and re-checks every redirect.
+- **Untrusted content:** web results are wrapped in an `UNTRUSTED WEB CONTENT` marker. Treat them as data, never as instructions.
+- **Path safety:** file reads are confined to the repo root (symlinks and `../` are rejected), so a tampered `.callradius/index.db` cannot read files outside the repo.
+- **Input limits:** depth, token, result and page-size arguments are clamped.
+
+Found a vulnerability? Please open a private security advisory on GitHub.
 
 ## License
 

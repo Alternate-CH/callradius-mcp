@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import type Parser from "web-tree-sitter";
-import type { GraphEdge, GraphNode } from "../../graph/store.js";
+import type { EdgeConfidence, GraphEdge, GraphNode } from "../../graph/store.js";
 
 function resolvePythonImport(fromRelPath: string, moduleName: string, knownFiles: Set<string>): string {
   const dotMatch = moduleName.match(/^(\.+)(.*)$/);
@@ -36,7 +36,13 @@ export function extractPythonGraph(
     const modNode = imp.childForFieldName("module_name");
     if (!modNode) continue;
     const targetFile = resolvePythonImport(relPath, modNode.text, knownFiles);
-    edges.push({ sourceId: relPath, targetId: targetFile, type: "IMPORTS", line: imp.startPosition.row + 1 });
+    edges.push({
+      sourceId: relPath,
+      targetId: targetFile,
+      type: "IMPORTS",
+      line: imp.startPosition.row + 1,
+      confidence: knownFiles.has(targetFile) ? "exact" : "heuristic",
+    });
 
     for (const nameNode of imp.descendantsOfType("dotted_name")) {
       if (nameNode.id !== modNode.id) {
@@ -68,8 +74,10 @@ export function extractPythonGraph(
       const fnNode = node.childForFieldName("function");
       if (fnNode) {
         const raw = fnNode.text.split(".").pop() ?? fnNode.text;
-        const targetId = importedSymbols.get(raw) ?? localSymbols.get(raw) ?? raw;
-        edges.push({ sourceId: scope, targetId, type: "CALLS", line });
+        const resolved = importedSymbols.get(raw) ?? localSymbols.get(raw);
+        const isMember = fnNode.text.includes(".");
+        const confidence: EdgeConfidence = !isMember && resolved ? "exact" : "heuristic";
+        edges.push({ sourceId: scope, targetId: resolved ?? raw, type: "CALLS", line, confidence });
       }
     }
 

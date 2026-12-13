@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import type Parser from "web-tree-sitter";
-import type { GraphEdge, GraphNode } from "../../graph/store.js";
+import type { EdgeConfidence, GraphEdge, GraphNode } from "../../graph/store.js";
 
 function resolveImportPath(
   fromRelPath: string,
@@ -56,6 +56,7 @@ export function extractTypeScriptGraph(
       targetId: targetFile,
       type: "IMPORTS",
       line: imp.startPosition.row + 1,
+      confidence: knownFiles.has(targetFile) ? "exact" : "heuristic",
     });
 
     for (const spec of imp.descendantsOfType("import_specifier")) {
@@ -87,8 +88,10 @@ export function extractTypeScriptGraph(
     }
   }
 
-  function resolveSymbol(name: string): string {
-    return importedSymbols.get(name) ?? localSymbols.get(name) ?? name;
+  function resolveSymbolWithConfidence(name: string): { targetId: string; confidence: EdgeConfidence } {
+    const resolved = importedSymbols.get(name) ?? localSymbols.get(name);
+    if (resolved) return { targetId: resolved, confidence: "exact" };
+    return { targetId: name, confidence: "heuristic" };
   }
 
   function isExported(node: Parser.SyntaxNode): boolean {
@@ -123,11 +126,13 @@ export function extractTypeScriptGraph(
               const extendsClause = child.namedChildren.find((c) => c.type === "extends_clause");
               const baseNode = extendsClause?.namedChildren[0];
               if (baseNode?.text) {
+                const { targetId, confidence } = resolveSymbolWithConfidence(baseNode.text);
                 edges.push({
                   sourceId: id,
-                  targetId: resolveSymbol(baseNode.text),
+                  targetId,
                   type: "EXTENDS",
                   line: baseNode.startPosition.row + 1,
+                  confidence,
                 });
               }
             }
@@ -187,23 +192,31 @@ export function extractTypeScriptGraph(
       const fnNode = node.childForFieldName("function");
       if (fnNode) {
         let targetId: string;
+        let confidence: EdgeConfidence;
         if (fnNode.type === "member_expression") {
           const obj = fnNode.childForFieldName("object")?.text ?? "";
           const prop = fnNode.childForFieldName("property")?.text ?? "";
           const nsFile = namespaceImports.get(obj);
-          targetId = nsFile ? `${nsFile}#${prop}` : resolveSymbol(prop);
+          if (nsFile) {
+            targetId = `${nsFile}#${prop}`;
+            confidence = "exact";
+          } else {
+            // Member calls like obj.method() cannot be type-resolved without a type checker
+            targetId = resolveSymbolWithConfidence(prop).targetId;
+            confidence = "heuristic";
+          }
         } else {
-          targetId = resolveSymbol(fnNode.text);
+          ({ targetId, confidence } = resolveSymbolWithConfidence(fnNode.text));
         }
-        edges.push({ sourceId: currentScope, targetId, type: "CALLS", line });
+        edges.push({ sourceId: currentScope, targetId, type: "CALLS", line, confidence });
       }
     }
 
     if (node.type === "new_expression") {
       const ctorNode = node.childForFieldName("constructor");
       if (ctorNode) {
-        const targetId = resolveSymbol(ctorNode.text);
-        edges.push({ sourceId: currentScope, targetId, type: "CALLS", line });
+        const { targetId, confidence } = resolveSymbolWithConfidence(ctorNode.text);
+        edges.push({ sourceId: currentScope, targetId, type: "CALLS", line, confidence });
       }
     }
 

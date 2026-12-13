@@ -5,3 +5,7 @@ dist/
 *.db
 *.db-wal
 *.db-shm
+# Local MCP client configs (machine-specific paths)
+.mcp.json
+.agents/
+.cursor/

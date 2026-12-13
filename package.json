@@ -1,13 +1,29 @@
 {
   "name": "callradius-mcp",
-  "version": "0.2.1",
+  "version": "1.0.0",
   "mcpName": "io.github.Alternate-CH/callradius-mcp",
   "description": "Local-first codebase dependency graph CLI and MCP server",
   "type": "module",
-  "bin": { "callradius-mcp": "./dist/cli/index.js" },
-  "files": ["dist", "README.md", "LICENSE"],
-  "repository": { "type": "git", "url": "git+https://github.com/Alternate-CH/callradius-mcp.git" },
-  "keywords": ["mcp", "mcp-server", "code-graph", "tree-sitter", "ai-coding", "ollama"],
+  "bin": {
+    "callradius-mcp": "./dist/cli/index.js"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Alternate-CH/callradius-mcp.git"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "code-graph",
+    "tree-sitter",
+    "ai-coding",
+    "ollama"
+  ],
   "scripts": {
     "build": "tsc",
     "prepublishOnly": "npm run build && npm test",
@@ -17,7 +33,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.0.0",
-    "better-sqlite3": "^11.0.0",
+    "better-sqlite3": "12.11.1",
     "commander": "^12.1.0",
     "ignore": "^6.0.0",
     "tree-sitter-wasms": "^0.1.13",
@@ -30,6 +46,8 @@
     "typescript": "^5.7.0",
     "vitest": "^2.1.0"
   },
-  "engines": { "node": ">=20.0.0" },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "license": "MIT"
 }

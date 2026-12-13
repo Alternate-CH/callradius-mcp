@@ -1,8 +1,5 @@
-import dns from "node:dns";
-import { lookup } from "node:dns/promises";
-import net from "node:net";
-
-dns.setDefaultResultOrder("ipv4first");
+import { guardedFetch } from "./net-guard.js";
+import { VERSION } from "../version.js";
 
 export type SearchEngine = "auto" | "github" | "wikipedia" | "duckduckgo" | "searxng";
 
@@ -19,16 +16,33 @@ const BROWSER_HEADERS = {
   "Accept-Language": "en-US,en;q=0.9",
 };
 
+// Entities are written as code points / escapes on purpose, so no tool can silently
+// "decode" this source file again (the previous version had no-op replacements).
+const NAMED_ENTITIES: Record<string, string> = {
+  amp: "\u0026",
+  lt: "\u003c",
+  gt: "\u003e",
+  quot: "\u0022",
+  apos: "\u0027",
+  nbsp: " ",
+};
+
+function fromCodePointSafe(n: number): string {
+  if (!Number.isInteger(n) || n < 0 || n > 0x10ffff || (n >= 0xd800 && n <= 0xdfff)) return "";
+  return String.fromCodePoint(n);
+}
+
+/** Decode HTML entities in a single pass (no double decoding). */
+export function decodeEntities(text: string): string {
+  return text.replace(/\u0026(#x[0-9a-f]+|#[0-9]+|[a-z]+);/gi, (match, body: string) => {
+    if (body.startsWith("#x") || body.startsWith("#X")) return fromCodePointSafe(parseInt(body.slice(2), 16));
+    if (body.startsWith("#")) return fromCodePointSafe(parseInt(body.slice(1), 10));
+    return NAMED_ENTITIES[body.toLowerCase()] ?? match;
+  });
+}
+
 function decodeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&")
-    .replace(/</g, "<")
-    .replace(/>/g, ">")
-    .replace(/"/g, '"')
-    .replace(/'/g, "'")
-    .replace(/<[^>]+>/g, "")
-    .replace(/\s+/g, " ")
-    .trim();
+  return decodeEntities(text.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
 }
 
 function extractDdgUrl(rawHref: string): string {
@@ -43,7 +57,7 @@ function extractDdgUrl(rawHref: string): string {
 async function searchGitHub(query: string, limit: number): Promise<WebSearchResult[]> {
   const res = await fetch(
     `https://api.github.com/search/repositories?q=${encodeURIComponent(query)}&per_page=${limit}`,
-    { headers: { "User-Agent": "callradius-mcp/0.1", Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(8_000) }
+    { headers: { "User-Agent": `callradius-mcp/${VERSION}`, Accept: "application/vnd.github+json" }, signal: AbortSignal.timeout(8_000) }
   );
   if (!res.ok) throw new Error(`GitHub search failed: ${res.status}`);
   const data = (await res.json()) as {
@@ -102,7 +116,12 @@ async function searchDuckDuckGo(query: string, limit: number): Promise<WebSearch
 async function searchSearxng(query: string, limit: number): Promise<WebSearchResult[]> {
   const searxUrl = process.env.SEARXNG_URL;
   if (!searxUrl) throw new Error("SEARXNG_URL environment variable is not set.");
-  const res = await fetch(`${searxUrl}/search?q=${encodeURIComponent(query)}&format=json`, {
+  // Operator-configured endpoint (may legitimately be localhost); still require http(s).
+  const base = new URL(searxUrl);
+  if (base.protocol !== "http:" && base.protocol !== "https:") {
+    throw new Error("SEARXNG_URL must be an http(s) URL.");
+  }
+  const res = await fetch(`${base.origin}${base.pathname.replace(/\/$/, "")}/search?q=${encodeURIComponent(query)}&format=json`, {
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`SearXNG failed: ${res.status}`);
@@ -116,9 +135,10 @@ async function searchSearxng(query: string, limit: number): Promise<WebSearchRes
 
 export async function searchWeb(
   query: string,
-  limit = 5,
+  limitArg = 5,
   engine: SearchEngine = (process.env.SEARCH_ENGINE as SearchEngine) ?? "auto"
 ): Promise<WebSearchResult[]> {
+  const limit = Math.min(20, Math.max(1, Math.trunc(limitArg)));
   if (engine === "github") return searchGitHub(query, limit);
   if (engine === "wikipedia") return searchWikipedia(query, limit);
   if (engine === "duckduckgo") return searchDuckDuckGo(query, limit);
@@ -135,104 +155,37 @@ export async function searchWeb(
   if (combined.length === 0) throw new Error("All search providers returned no results.");
   return combined.slice(0, limit);
 }
-function isPrivateOrReservedIp(ip: string): boolean {
-  const normalized = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
-  if (net.isIPv4(normalized)) {
-    const parts = normalized.split(".").map(Number);
-    const a = parts[0] ?? 0;
-    const b = parts[1] ?? 0;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
-    return false;
-  }
-  const lower = normalized.toLowerCase();
-  return (
-    lower === "::" ||
-    lower === "::1" ||
-    lower.startsWith("fc") ||
-    lower.startsWith("fd") ||
-    lower.startsWith("fe80:")
-  );
-}
 
-async function assertPublicHttpUrl(rawUrl: string): Promise<URL> {
-  const parsed = new URL(rawUrl);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`Blocked non-HTTP(S) protocol: ${parsed.protocol}`);
-  }
-  const hostname = parsed.hostname.replace(/^\[|\]$/g, "");
-  if (hostname === "localhost" || hostname.endsWith(".local")) {
-    throw new Error(`Blocked private/local hostname: ${hostname}`);
-  }
-  if (net.isIP(hostname)) {
-    if (isPrivateOrReservedIp(hostname)) {
-      throw new Error(`Blocked private/reserved IP: ${hostname}`);
-    }
-    return parsed;
-  }
-  const records = await lookup(hostname, { all: true });
-  if (records.length === 0 || records.some((r) => isPrivateOrReservedIp(r.address))) {
-    throw new Error(`Blocked private/reserved DNS target for ${hostname}`);
-  }
-  return parsed;
-}
+const TEXT_TYPES = /^(text\/|application\/(json|xml|xhtml\+xml|.*\+json|.*\+xml))/i;
 
-export async function fetchWebPage(url: string, maxChars = 4000): Promise<string> {
-  const MAX_BYTES = 1_048_576;
-  let currentUrl = await assertPublicHttpUrl(url);
-  let res: Response | undefined;
-
-  for (let hop = 0; hop < 4; hop++) {
-    res = await fetch(currentUrl.toString(), {
-      redirect: "manual",
-      signal: AbortSignal.timeout(10_000),
-      headers: { "User-Agent": "callradius-mcp/0.1" },
-    });
-    if (res.status >= 300 && res.status < 400) {
-      const location = res.headers.get("location");
-      if (!location) throw new Error(`Redirect (${res.status}) missing Location header`);
-      currentUrl = await assertPublicHttpUrl(new URL(location, currentUrl).toString());
-      continue;
-    }
-    break;
-  }
-
-  if (!res || !res.ok) {
-    throw new Error(`HTTP ${res?.status ?? "error"} fetching ${currentUrl.toString()}`);
-  }
-
-  const contentLength = Number(res.headers.get("content-length") ?? "0");
-  if (contentLength > MAX_BYTES) {
-    throw new Error(`Response too large (${contentLength} bytes > ${MAX_BYTES})`);
-  }
-
-  const reader = res.body?.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  if (reader) {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        totalBytes += value.byteLength;
-        if (totalBytes > MAX_BYTES) {
-          await reader.cancel();
-          throw new Error(`Response too large (> ${MAX_BYTES} bytes)`);
-        }
-        chunks.push(value);
-      }
-    }
-  }
-  const html = Buffer.concat(chunks).toString("utf8");
-  const text = html
-    .replace(/<script[\s\S]*?<\/script>/gi, " ")
-    .replace(/<style[\s\S]*?<\/style>/gi, " ")
-    .replace(/<[^>]+>/g, " ")
+export function htmlToText(html: string): string {
+  return decodeEntities(
+    html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<!--[\s\S]*?-->/g, " ")
+      .replace(/<[^>]+>/g, " ")
+  )
     .replace(/\s+/g, " ")
     .trim();
+}
+
+/** SSRF-guarded page fetch. Output is untrusted: the MCP layer wraps it with a warning marker. */
+export async function fetchWebPage(url: string, maxChars = 4000): Promise<string> {
+  const res = await guardedFetch(url, {
+    maxBytes: 1_048_576,
+    timeoutMs: 10_000,
+    maxRedirects: 4,
+    headers: { "User-Agent": `callradius-mcp/${VERSION}`, Accept: BROWSER_HEADERS.Accept },
+  });
+
+  if (res.contentType && !TEXT_TYPES.test(res.contentType)) {
+    throw new Error(`Unsupported content type: ${res.contentType.split(";")[0]}`);
+  }
+
+  const raw = res.body.toString("utf8");
+  const looksHtml = /html/i.test(res.contentType) || /<html|<body|<!doctype/i.test(raw.slice(0, 1000));
+  const text = looksHtml ? htmlToText(raw) : raw.replace(/\s+/g, " ").trim();
 
   return text.length > maxChars ? `${text.slice(0, maxChars)}\n\n[Truncated at ${maxChars} chars]` : text;
 }

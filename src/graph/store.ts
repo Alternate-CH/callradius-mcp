@@ -4,6 +4,7 @@ import { dirname } from "node:path";
 
 export type NodeKind = "file" | "function" | "class" | "interface" | "variable" | "method";
 export type EdgeType = "IMPORTS" | "CALLS" | "EXTENDS";
+export type EdgeConfidence = "exact" | "heuristic";
 
 export interface GraphNode {
   id: string;
@@ -19,6 +20,7 @@ export interface GraphEdge {
   targetId: string;
   type: EdgeType;
   line: number;
+  confidence?: EdgeConfidence;
 }
 
 export class GraphStore {
@@ -59,7 +61,8 @@ constructor(dbPath: string) {
         source_id  TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
         target_id  TEXT NOT NULL,
         type       TEXT NOT NULL,
-        line       INTEGER NOT NULL
+        line       INTEGER NOT NULL,
+        confidence TEXT NOT NULL DEFAULT 'heuristic'
       );
 
       CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path);
@@ -67,6 +70,11 @@ constructor(dbPath: string) {
       CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
       CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
     `);
+
+    const cols = this.db.prepare("PRAGMA table_info(edges)").all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === "confidence")) {
+      this.db.exec("ALTER TABLE edges ADD COLUMN confidence TEXT NOT NULL DEFAULT 'heuristic'");
+    }
   }
 
   getFileHash(filePath: string): string | undefined {
@@ -101,8 +109,8 @@ constructor(dbPath: string) {
       VALUES (?, ?, ?, ?, ?, ?)
     `);
     const insertEdge = this.db.prepare(`
-      INSERT INTO edges (source_id, target_id, type, line)
-      VALUES (?, ?, ?, ?)
+      INSERT INTO edges (source_id, target_id, type, line, confidence)
+      VALUES (?, ?, ?, ?, ?)
     `);
 
     const tx = this.db.transaction(() => {
@@ -113,17 +121,59 @@ constructor(dbPath: string) {
         insertNode.run(n.id, n.filePath, n.symbol, n.kind, n.line, n.exported ? 1 : 0);
       }
       for (const e of edges) {
-        insertEdge.run(e.sourceId, e.targetId, e.type, e.line);
+        insertEdge.run(e.sourceId, e.targetId, e.type, e.line, e.confidence ?? "heuristic");
       }
     });
 
     tx();
   }
 
-  findCallers(targetId: string): Array<{ sourceId: string; type: EdgeType; line: number }> {
+  findCallers(
+    targetId: string
+  ): Array<{ sourceId: string; type: EdgeType; line: number; confidence: EdgeConfidence }> {
     return this.db
-      .prepare("SELECT source_id AS sourceId, type, line FROM edges WHERE target_id = ?")
-      .all(targetId) as Array<{ sourceId: string; type: EdgeType; line: number }>;
+      .prepare("SELECT source_id AS sourceId, type, line, confidence FROM edges WHERE target_id = ?")
+      .all(targetId) as Array<{
+      sourceId: string;
+      type: EdgeType;
+      line: number;
+      confidence: EdgeConfidence;
+    }>;
+  }
+
+  findCallees(
+    sourceId: string
+  ): Array<{ targetId: string; type: EdgeType; line: number; confidence: EdgeConfidence }> {
+    return this.db
+      .prepare(
+        "SELECT target_id AS targetId, type, line, confidence FROM edges WHERE source_id = ? ORDER BY line ASC"
+      )
+      .all(sourceId) as Array<{
+      targetId: string;
+      type: EdgeType;
+      line: number;
+      confidence: EdgeConfidence;
+    }>;
+  }
+
+  getFileSkeleton(
+    filePath: string
+  ): Array<{ id: string; symbol: string; kind: NodeKind; line: number; exported: boolean }> {
+    const rows = this.db
+      .prepare(
+        `SELECT id, symbol, kind, line, exported
+         FROM nodes
+         WHERE file_path = ? AND kind != 'file'
+         ORDER BY line ASC`
+      )
+      .all(filePath) as Array<{
+      id: string;
+      symbol: string;
+      kind: NodeKind;
+      line: number;
+      exported: number;
+    }>;
+    return rows.map((r) => ({ ...r, exported: Boolean(r.exported) }));
   }
 
   searchSymbols(

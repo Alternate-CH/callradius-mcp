@@ -4,6 +4,11 @@ import { dirname, resolve } from "node:path";
 
 export type SupportedClient = "codex" | "antigravity" | "claude" | "cursor" | "vscode" | "gemini";
 
+export interface SetupOptions {
+  /** Add --enable-web to the generated server args (web tools are off by default). */
+  enableWeb?: boolean;
+}
+
 function mergeJsonConfig(
   filePath: string,
   rootKey: "mcpServers" | "servers",
@@ -25,12 +30,17 @@ function mergeJsonConfig(
   writeFileSync(filePath, JSON.stringify(existing, null, 2) + "\n", "utf8");
 }
 
-export function setupClient(client: SupportedClient, repoRoot: string): string {
+export function setupClient(
+  client: SupportedClient,
+  repoRoot: string,
+  options: SetupOptions = {}
+): string {
   const absRepo = resolve(repoRoot);
   const serverEntry = resolve(absRepo, "dist", "cli", "index.js");
   // Use absolute node path so GUI apps (Antigravity/Claude Desktop) never fail on PATH
   const nodeBin = process.execPath;
   const args = [serverEntry, "serve", "--cwd", absRepo];
+  if (options.enableWeb) args.push("--enable-web");
 
   if (client === "codex") {
     const tomlPath = resolve(homedir(), ".codex", "config.toml");

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import type { GraphStore } from "./store.js";
-import { collectImpact } from "../mcp/server.js";
+import { collectImpact } from "./impact.js";
+import { resolveInside } from "../util/paths.js";
 
 export interface PackOptions {
   maxTokens?: number;
@@ -17,6 +17,8 @@ export interface PackedContextResult {
   omitted: number;
 }
 
+const MAX_LINE_CHARS = 300;
+
 function estimateTokens(text: string): number {
   return Math.ceil(text.length / 4);
 }
@@ -31,13 +33,18 @@ function parseNodeLocation(nodeId: string): { filePath: string; symbol?: string 
 }
 
 function readSnippet(repoRoot: string, filePath: string, line: number, radius: number): string {
+  const safePath = resolveInside(repoRoot, filePath);
+  if (!safePath) return "// [file unavailable]";
   try {
-    const lines = readFileSync(resolve(repoRoot, filePath), "utf8").split(/\r?\n/);
+    const lines = readFileSync(safePath, "utf8").split(/\r?\n/);
     const start = Math.max(0, line - 2);
     const end = Math.min(lines.length, line + radius);
     return lines
       .slice(start, end)
-      .map((content, idx) => `${start + idx + 1}: ${content}`)
+      .map((content, idx) => {
+        const text = content.length > MAX_LINE_CHARS ? `${content.slice(0, MAX_LINE_CHARS)} …[line truncated]` : content;
+        return `${start + idx + 1}: ${text}`;
+      })
       .join("\n");
   } catch {
     return "// [file unavailable]";
@@ -113,7 +120,7 @@ export function packContext(
     included++;
   }
 
-if (omitted > 0) {
+  if (omitted > 0) {
     const footer = `\n[WARNING: Context truncated — ${omitted} lower-priority call sites omitted to stay within ~${maxTokens} est. tokens. Increase maxTokens or maxDepth to inspect more. Warn the user about this.]\n`;
     sections.push(footer);
     usedTokens += estimateTokens(footer);
