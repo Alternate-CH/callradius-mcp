@@ -67,6 +67,7 @@ describe("indexRepository", () => {
       sourceId: "src/classes.ts#Derived",
       type: "EXTENDS",
       line: 2,
+      confidence: "exact",
     });
     expect(runNodes).toEqual([
       { id: "src/classes.ts#Derived.run", kind: "method" },
