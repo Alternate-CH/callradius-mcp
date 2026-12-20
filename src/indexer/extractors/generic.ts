@@ -35,6 +35,35 @@ export const LANG_SPECS: Record<string, LangSpec> = {
   },
 };
 
+function extractDeclarationName(node: Parser.SyntaxNode): string | undefined {
+  const direct = node.childForFieldName("name")?.text;
+  if (direct) return direct;
+
+  // C/C++ function_definition stores the identifier inside a nested declarator field
+  if (node.type === "function_definition") {
+    let current: Parser.SyntaxNode | null = node.childForFieldName("declarator");
+    while (current) {
+      if (current.type === "identifier" || current.type === "field_identifier") {
+        return current.text;
+      }
+      if (current.type === "qualified_identifier") {
+        return current.childForFieldName("name")?.text ?? current.text;
+      }
+      if (
+        current.type === "function_declarator" ||
+        current.type === "pointer_declarator" ||
+        current.type === "reference_declarator"
+      ) {
+        current = current.childForFieldName("declarator");
+        continue;
+      }
+      current = current.namedChildren[0] ?? null;
+    }
+  }
+
+  return undefined;
+}
+
 export function extractGenericGraph(
   relPath: string,
   tree: Parser.Tree,
@@ -54,7 +83,7 @@ export function extractGenericGraph(
   }
 
   for (const decl of tree.rootNode.descendantsOfType(Object.keys(spec.declTypes))) {
-    const name = decl.childForFieldName("name")?.text;
+    const name = extractDeclarationName(decl);
     if (name) localSymbols.set(name, `${relPath}#${name}`);
   }
 
@@ -63,7 +92,7 @@ export function extractGenericGraph(
     const kind = spec.declTypes[node.type];
 
     if (kind) {
-      const symbol = node.childForFieldName("name")?.text;
+      const symbol = extractDeclarationName(node);
       if (symbol) {
         const id = `${relPath}#${symbol}`;
         nodes.push({ id, filePath: relPath, symbol, kind, line, exported: true });

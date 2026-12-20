@@ -10,6 +10,7 @@ import { packContext } from "../graph/packer.js";
 import { collectImpact } from "../graph/impact.js";
 import { getGitCoChanges } from "../graph/git-risk.js";
 import { getDiffImpact } from "../graph/diff-impact.js";
+import { getSymbolSource, type RetrievalMode } from "../graph/source-retrieval.js";
 import { fetchWebPage, searchWeb, type SearchEngine } from "./web-search.js";
 import { indexRepository } from "../indexer/parser.js";
 import { VERSION } from "../version.js";
@@ -22,11 +23,16 @@ export interface McpServerOptions {
 }
 
 const SEARCH_ENGINES: SearchEngine[] = ["auto", "github", "wikipedia", "duckduckgo", "searxng"];
+const RETRIEVAL_MODES: RetrievalMode[] = ["symbol", "text", "range"];
 const WEB_TOOLS = ["search_web", "fetch_webpage"];
 const END_MARKER = "[END UNTRUSTED WEB CONTENT]";
 
 function isSearchEngine(value: unknown): value is SearchEngine {
   return typeof value === "string" && SEARCH_ENGINES.some((engine) => engine === value);
+}
+
+function isRetrievalMode(value: unknown): value is RetrievalMode {
+  return typeof value === "string" && RETRIEVAL_MODES.some((m) => m === value);
 }
 
 /** Clamp a numeric tool argument to a safe range. */
@@ -111,8 +117,87 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
       },
     },
     {
+      name: "get_symbol_source",
+      description:
+        "Retrieve the exact source code of a symbol (via Tree-sitter syntax boundaries), text occurrences with context lines, or an explicit line range — without reading whole files. " +
+        "Use `get_symbol_source` when you know a symbol name/ID or need its implementation, `search_symbols` to discover symbol names/IDs first, `get_file_skeleton` for a file outline, and `pack_context` to gather impacted callers within a token budget.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          mode: {
+            type: "string",
+            enum: RETRIEVAL_MODES,
+            description:
+              'Retrieval mode: "symbol" (default, Tree-sitter declaration extraction), "text" (substring search with contextLines), or "range" (exact startLine..endLine slice).',
+          },
+          symbol: {
+            type: "string",
+            description:
+              'Symbol name, qualified name (e.g. "CustomerService.buy"), or full node ID (e.g. "src/customer/purchase.ts#Customer_buy_trigger"). Used in mode="symbol".',
+          },
+          query: {
+            type: "string",
+            description: 'Text string to search for in mode="text" (or fallback alias for symbol in mode="symbol").',
+          },
+          filePath: {
+            type: "string",
+            description:
+              'Relative repository file path. Required for mode="range"; optional filter to disambiguate identically named symbols in mode="symbol" or narrow mode="text".',
+          },
+          startLine: {
+            type: "number",
+            description: '1-based start line (inclusive) for mode="range".',
+          },
+          endLine: {
+            type: "number",
+            description: '1-based end line (inclusive) for mode="range".',
+          },
+          contextLines: {
+            type: "number",
+            description: 'Lines of surrounding context before/after each hit in mode="text" (default: 5, max: 25).',
+          },
+          caseSensitive: {
+            type: "boolean",
+            description: 'Case-sensitive matching in mode="text" (default: true).',
+          },
+          includeLineNumbers: {
+            type: "boolean",
+            description: "Prefix returned source lines with line numbers (default: true).",
+          },
+          includeCallers: {
+            type: "boolean",
+            description: 'Include a compact list of direct callers (names & locations) for each symbol match in mode="symbol" (default: false).',
+          },
+          maxCallers: {
+            type: "number",
+            description: "Max callers to include when includeCallers=true (default: 5, max: 50).",
+          },
+          includeRelated: {
+            type: "boolean",
+            description: 'Include a compact list of direct callees/imports/extends for each symbol match in mode="symbol" (default: false).',
+          },
+          maxMatches: {
+            type: "number",
+            description: "Max matches to return (default: 5 for symbol, 10 for text; max: 20 for symbol, 50 for text).",
+          },
+          maxLines: {
+            type: "number",
+            description: "Max lines per returned snippet/range (default: 200, max: 2000).",
+          },
+          maxChars: {
+            type: "number",
+            description: "Max total characters returned (default: 16000, max: 100000).",
+          },
+          maxTokens: {
+            type: "number",
+            description: "Optional approximate token budget (chars/4) capping output size (min: 50, max: 32000).",
+          },
+        },
+      },
+    },
+    {
       name: "get_file_skeleton",
-      description: "Return a compact structural outline (symbols, kinds, lines, exports) of a file without reading its full contents.",
+      description: "Return a compact structural outline (symbols, kinds, lines, exports) of a file without reading its full contents. Use get_symbol_source to fetch the body of a specific symbol.",
       inputSchema: {
         type: "object",
         properties: {
@@ -159,7 +244,7 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
     },
     {
       name: "pack_context",
-      description: "Pack the highest-priority impacted code slices into a strict token budget.",
+      description: "Pack the highest-priority impacted code slices into a strict token budget. Use get_symbol_source when you only need one specific symbol's full implementation.",
       inputSchema: {
         type: "object",
         properties: {
@@ -172,7 +257,7 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
     },
     {
       name: "search_symbols",
-      description: "Search indexed functions, classes, and files by partial name to find exact targetIds.",
+      description: "Search indexed functions, classes, and files by partial name to find exact targetIds. Follow up with get_symbol_source to retrieve a symbol's source code.",
       inputSchema: {
         type: "object",
         properties: {
@@ -272,6 +357,36 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
         const sourceId = str(args?.sourceId);
         if (!sourceId) return errorResult("Missing required argument: sourceId");
         return textResult(JSON.stringify(store.findCallees(sourceId), null, 2));
+      }
+
+      if (name === "get_symbol_source") {
+        await ensureFreshIndex();
+        const modeArg = args?.mode;
+        if (modeArg !== undefined && !isRetrievalMode(modeArg)) {
+          return errorResult(`Invalid mode. Expected one of: ${RETRIEVAL_MODES.join(", ")}`);
+        }
+        const mode: RetrievalMode = modeArg ?? "symbol";
+        const result = await getSymbolSource(repoRoot, store, {
+          mode,
+          ...(typeof args?.symbol === "string" ? { symbol: str(args.symbol) } : {}),
+          ...(typeof args?.query === "string" ? { query: str(args.query) } : {}),
+          ...(typeof args?.filePath === "string" ? { filePath: str(args.filePath, 1000) } : {}),
+          ...(typeof args?.startLine === "number" ? { startLine: args.startLine } : {}),
+          ...(typeof args?.endLine === "number" ? { endLine: args.endLine } : {}),
+          ...(typeof args?.contextLines === "number" ? { contextLines: args.contextLines } : {}),
+          ...(typeof args?.caseSensitive === "boolean" ? { caseSensitive: args.caseSensitive } : {}),
+          ...(typeof args?.includeLineNumbers === "boolean"
+            ? { includeLineNumbers: args.includeLineNumbers }
+            : {}),
+          ...(typeof args?.includeCallers === "boolean" ? { includeCallers: args.includeCallers } : {}),
+          ...(typeof args?.maxCallers === "number" ? { maxCallers: args.maxCallers } : {}),
+          ...(typeof args?.includeRelated === "boolean" ? { includeRelated: args.includeRelated } : {}),
+          ...(typeof args?.maxMatches === "number" ? { maxMatches: args.maxMatches } : {}),
+          ...(typeof args?.maxLines === "number" ? { maxLines: args.maxLines } : {}),
+          ...(typeof args?.maxChars === "number" ? { maxChars: args.maxChars } : {}),
+          ...(typeof args?.maxTokens === "number" ? { maxTokens: args.maxTokens } : {}),
+        });
+        return textResult(JSON.stringify(result, null, 2));
       }
 
       if (name === "get_file_skeleton") {

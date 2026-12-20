@@ -2,7 +2,7 @@ import Database from "better-sqlite3";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 
-export type NodeKind = "file" | "function" | "class" | "interface" | "variable" | "method";
+export type NodeKind = "file" | "function" | "class" | "interface" | "type" | "variable" | "method";
 export type EdgeType = "IMPORTS" | "CALLS" | "EXTENDS";
 export type EdgeConfidence = "exact" | "heuristic";
 
@@ -13,6 +13,11 @@ export interface GraphNode {
   kind: NodeKind;
   line: number;
   exported: boolean;
+  endLine?: number;
+  startByte?: number;
+  endByte?: number;
+  parentSymbol?: string;
+  language?: string;
 }
 
 export interface GraphEdge {
@@ -71,9 +76,25 @@ constructor(dbPath: string) {
       CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
     `);
 
-    const cols = this.db.prepare("PRAGMA table_info(edges)").all() as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === "confidence")) {
+    const edgeCols = this.db.prepare("PRAGMA table_info(edges)").all() as Array<{ name: string }>;
+    if (!edgeCols.some((c) => c.name === "confidence")) {
       this.db.exec("ALTER TABLE edges ADD COLUMN confidence TEXT NOT NULL DEFAULT 'heuristic'");
+    }
+
+    // Backward-compatible boundary metadata migrations for existing SQLite indexes
+    const nodeCols = this.db.prepare("PRAGMA table_info(nodes)").all() as Array<{ name: string }>;
+    const existingNodeCols = new Set(nodeCols.map((c) => c.name));
+    const nodeMigrations: Array<[string, string]> = [
+      ["end_line", "INTEGER"],
+      ["start_byte", "INTEGER"],
+      ["end_byte", "INTEGER"],
+      ["parent_symbol", "TEXT"],
+      ["language", "TEXT"],
+    ];
+    for (const [colName, colType] of nodeMigrations) {
+      if (!existingNodeCols.has(colName)) {
+        this.db.exec(`ALTER TABLE nodes ADD COLUMN ${colName} ${colType}`);
+      }
     }
   }
 
@@ -105,8 +126,11 @@ constructor(dbPath: string) {
     // its outgoing edges go with them via ON DELETE CASCADE on edges.source_id.
     const deleteNodes = this.db.prepare("DELETE FROM nodes WHERE file_path = ?");
     const insertNode = this.db.prepare(`
-      INSERT OR IGNORE INTO nodes (id, file_path, symbol, kind, line, exported)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT OR IGNORE INTO nodes (
+        id, file_path, symbol, kind, line, exported,
+        end_line, start_byte, end_byte, parent_symbol, language
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertEdge = this.db.prepare(`
       INSERT INTO edges (source_id, target_id, type, line, confidence)
@@ -117,7 +141,19 @@ constructor(dbPath: string) {
       insertFile.run(filePath, hash, Date.now());
       deleteNodes.run(filePath);
       for (const n of nodes) {
-        insertNode.run(n.id, n.filePath, n.symbol, n.kind, n.line, n.exported ? 1 : 0);
+        insertNode.run(
+          n.id,
+          n.filePath,
+          n.symbol,
+          n.kind,
+          n.line,
+          n.exported ? 1 : 0,
+          n.endLine ?? null,
+          n.startByte ?? null,
+          n.endByte ?? null,
+          n.parentSymbol ?? null,
+          n.language ?? null
+        );
       }
       for (const e of edges) {
         insertEdge.run(e.sourceId, e.targetId, e.type, e.line, e.confidence ?? "heuristic");
@@ -173,6 +209,152 @@ constructor(dbPath: string) {
       exported: number;
     }>;
     return rows.map((r) => ({ ...r, exported: Boolean(r.exported) }));
+  }
+
+  getNodesInFile(filePath: string): GraphNode[] {
+    const rows = this.db
+      .prepare(
+        `SELECT id, file_path AS filePath, symbol, kind, line, exported,
+                end_line AS endLine, start_byte AS startByte, end_byte AS endByte,
+                parent_symbol AS parentSymbol, language
+         FROM nodes
+         WHERE file_path = ? AND kind != 'file'
+         ORDER BY line ASC`
+      )
+      .all(filePath) as Array<{
+      id: string;
+      filePath: string;
+      symbol: string;
+      kind: NodeKind;
+      line: number;
+      exported: number;
+      endLine: number | null;
+      startByte: number | null;
+      endByte: number | null;
+      parentSymbol: string | null;
+      language: string | null;
+    }>;
+    return rows.map((r) => ({
+      id: r.id,
+      filePath: r.filePath,
+      symbol: r.symbol,
+      kind: r.kind,
+      line: r.line,
+      exported: Boolean(r.exported),
+      ...(r.endLine !== null ? { endLine: r.endLine } : {}),
+      ...(r.startByte !== null ? { startByte: r.startByte } : {}),
+      ...(r.endByte !== null ? { endByte: r.endByte } : {}),
+      ...(r.parentSymbol !== null ? { parentSymbol: r.parentSymbol } : {}),
+      ...(r.language !== null ? { language: r.language } : {}),
+    }));
+  }
+
+  getNodeById(id: string): GraphNode | undefined {
+    const row = this.db
+      .prepare(
+        `SELECT id, file_path AS filePath, symbol, kind, line, exported,
+                end_line AS endLine, start_byte AS startByte, end_byte AS endByte,
+                parent_symbol AS parentSymbol, language
+         FROM nodes
+         WHERE id = ?`
+      )
+      .get(id) as
+      | {
+          id: string;
+          filePath: string;
+          symbol: string;
+          kind: NodeKind;
+          line: number;
+          exported: number;
+          endLine: number | null;
+          startByte: number | null;
+          endByte: number | null;
+          parentSymbol: string | null;
+          language: string | null;
+        }
+      | undefined;
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      filePath: row.filePath,
+      symbol: row.symbol,
+      kind: row.kind,
+      line: row.line,
+      exported: Boolean(row.exported),
+      ...(row.endLine !== null ? { endLine: row.endLine } : {}),
+      ...(row.startByte !== null ? { startByte: row.startByte } : {}),
+      ...(row.endByte !== null ? { endByte: row.endByte } : {}),
+      ...(row.parentSymbol !== null ? { parentSymbol: row.parentSymbol } : {}),
+      ...(row.language !== null ? { language: row.language } : {}),
+    };
+  }
+
+  findNodesForSource(
+    query: string,
+    options: { filePath?: string; limit?: number } = {}
+  ): Array<GraphNode & { matchRank: number }> {
+    const limit = options.limit ?? 20;
+    const fileClause = options.filePath ? "AND file_path = ?" : "";
+
+    // matchRank: 0 = exact id, 1 = exact symbol, 2 = qualified suffix (.symbol), 3 = partial
+    const rows = this.db
+      .prepare(
+        `SELECT id, file_path AS filePath, symbol, kind, line, exported,
+                end_line AS endLine, start_byte AS startByte, end_byte AS endByte,
+                parent_symbol AS parentSymbol, language,
+                CASE
+                  WHEN id = ? THEN 0
+                  WHEN symbol = ? THEN 1
+                  WHEN symbol LIKE ? THEN 2
+                  ELSE 3
+                END AS matchRank
+         FROM nodes
+         WHERE kind != 'file'
+           AND (id = ? OR symbol = ? OR symbol LIKE ? OR symbol LIKE ? OR id LIKE ?)
+           ${fileClause}
+         ORDER BY matchRank ASC, exported DESC, line ASC
+         LIMIT ?`
+      )
+      .all(
+        query,
+        query,
+        `%.${query}`,
+        query,
+        query,
+        `%.${query}`,
+        `%${query}%`,
+        `%${query}%`,
+        ...(options.filePath ? [options.filePath] : []),
+        limit
+      ) as Array<{
+      id: string;
+      filePath: string;
+      symbol: string;
+      kind: NodeKind;
+      line: number;
+      exported: number;
+      endLine: number | null;
+      startByte: number | null;
+      endByte: number | null;
+      parentSymbol: string | null;
+      language: string | null;
+      matchRank: number;
+    }>;
+
+    return rows.map((r) => ({
+      id: r.id,
+      filePath: r.filePath,
+      symbol: r.symbol,
+      kind: r.kind,
+      line: r.line,
+      exported: Boolean(r.exported),
+      matchRank: r.matchRank,
+      ...(r.endLine !== null ? { endLine: r.endLine } : {}),
+      ...(r.startByte !== null ? { startByte: r.startByte } : {}),
+      ...(r.endByte !== null ? { endByte: r.endByte } : {}),
+      ...(r.parentSymbol !== null ? { parentSymbol: r.parentSymbol } : {}),
+      ...(r.language !== null ? { language: r.language } : {}),
+    }));
   }
 
   searchSymbols(

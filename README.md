@@ -20,7 +20,8 @@ When an AI coding assistant needs to change a function, it usually runs `grep` a
 - [CLI Commands](#cli-commands)
 - [MCP Client Setup](#mcp-client-setup)
 - [Using with Local Models (Ollama, Cline, Jan)](#using-with-local-models-ollama-cline-jan)
-- [MCP Tools Reference (8 Tools)](#mcp-tools-reference-8-tools)
+- [MCP Tools Reference (13 Tools)](#mcp-tools-reference-13-tools)
+- [`get_symbol_source` Guide](#get_symbol_source-guide)
 - [Supported Languages](#supported-languages)
 - [Troubleshooting & FAQ](#troubleshooting--faq)
 - [Roadmap](#roadmap)
@@ -101,7 +102,7 @@ Target: `src/graph/store.ts#GraphStore`
 ## Quick Start
 
 ### Prerequisites
-- **Node.js 20+**
+- **Node.js 22+**
 - **npm**
 
 ### Install & Build
@@ -234,13 +235,16 @@ args = ["/absolute/path/to/callradius-mcp/dist/cli/index.js", "serve"]
 
 ---
 
-## MCP Tools Reference (12 Tools)
+## MCP Tools Reference (13 Tools)
+
+11 graph & source tools are enabled by default; `search_web` and `fetch_webpage` are opt-in via `--enable-web` (or `CALLRADIUS_ENABLE_WEB=1`).
 
 All graph tools automatically run a throttled **staleness guard** before querying so edits made mid-session are reflected immediately, and edges include **`confidence` (`exact` vs `heuristic`)** labels.
 
 | Tool | What It Does | Example Prompt for Your AI |
 | :--- | :--- | :--- |
-| `search_symbols` | Searches indexed functions, classes, methods, and files by name. | *"Search for symbols matching `Store`."* |
+| `search_symbols` | Searches indexed functions, classes, methods, and files by name to find node IDs. | *"Search for symbols matching `Store`."* |
+| `get_symbol_source` | Retrieves exact source code for a symbol (via Tree-sitter), text occurrences with context lines, or explicit line ranges — without reading whole files. | *"Show me the implementation of `replaceFileGraph`."* |
 | `find_callers` | Finds direct callers and importers of a symbol or file. | *"Find all callers of `replaceFileGraph`."* |
 | `get_callees` | Finds outbound calls and imports made by a symbol or file. | *"What does `packContext` call?"* |
 | `get_file_skeleton` | Returns a compact outline (symbols, kinds, lines, exports) of a file. | *"Give me the skeleton of `src/graph/store.ts`."* |
@@ -250,8 +254,104 @@ All graph tools automatically run a throttled **staleness guard** before queryin
 | `pack_context` | Packs BFS-ordered code slices around a symbol under `maxTokens` (default `2000`). | *"Pack context for `packContext` within 1500 tokens."* |
 | `get_repo_map` | Returns a compact structural overview of files and key symbols. | *"Give me a repo map of this project."* |
 | `reindex_repo` | Incrementally re-indexes modified files using SHA-256 hashes. | *"Reindex the repo after my latest edits."* |
-| `search_web` | Searches the web (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`). | *"Search GitHub for `web-tree-sitter` examples."* |
-| `fetch_webpage` | Fetches a URL and strips HTML into clean text capped at `maxChars`. | *"Fetch and summarize that documentation page."* |
+| `search_web` | Searches the web (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`). Opt-in. | *"Search GitHub for `web-tree-sitter` examples."* |
+| `fetch_webpage` | Fetches a URL and strips HTML into clean text capped at `maxChars`. Opt-in. | *"Fetch and summarize that documentation page."* |
+
+---
+
+## `get_symbol_source` Guide
+
+Unlike `search_symbols` (which only returns symbol names, kinds, file paths, and line numbers) or `pack_context` (which gathers impacted callers within a token budget), `get_symbol_source` retrieves the **actual implementation** using WebAssembly Tree-sitter AST boundaries — so braces in strings, comments, template literals, and nested blocks do not cut declarations short.
+
+### Recommended Workflow
+
+1. `get_repo_map` — orient yourself in the repository.
+2. `search_symbols` — find candidate symbol IDs.
+3. `get_symbol_source` — read the exact implementation of the symbol you need.
+4. `find_callers` / `get_impact` — check where it is used and its blast radius.
+5. `pack_context` — pull in impacted call sites when editing across files.
+
+### Retrieval Modes
+
+- **`symbol` (default):** Extracts the full declaration matching `symbol` (exact node ID, symbol name, qualified `Class.method`, or partial fallback with `suggestions`). Uses indexed byte boundaries when fresh and falls back to single-file Tree-sitter parsing if a file changed on disk or the DB predates boundary columns.
+- **`text`:** Substring search across indexed, non-ignored supported files returning `contextLines` before/after each match (default `5`, max `25`) and marking `isDefinition` when a match lands on an indexed declaration line.
+- **`range`:** Returns an exact inclusive `startLine`–`endLine` slice from a validated `filePath`.
+
+### Arguments
+
+| Argument | Modes | Description |
+| :--- | :--- | :--- |
+| `mode` | all | `"symbol"` (default), `"text"`, or `"range"`. |
+| `symbol` | `symbol` | Symbol name, qualified name (e.g. `CustomerService.buy`), or node ID (e.g. `src/customer/purchase.ts#Customer_buy_trigger`). |
+| `query` | `text` | Substring to match (also accepted as a fallback alias for `symbol`). |
+| `filePath` | all | Relative repo path. Required for `range`; optional disambiguation filter for `symbol` and `text`. |
+| `startLine` / `endLine` | `range` | 1-based inclusive line numbers. |
+| `contextLines` | `text` | Surrounding lines before/after each match (default `5`, max `25`). |
+| `caseSensitive` | `text` | Case-sensitive text matching (default `true`). |
+| `includeLineNumbers` | all | Prefix lines with line numbers (default `true`). |
+| `includeCallers` / `maxCallers` | `symbol` | Attach compact caller list (default `false`, max `5`). |
+| `includeRelated` | `symbol` | Attach compact outbound callees/imports/extends list (default `false`). |
+| `maxMatches` / `maxLines` / `maxChars` / `maxTokens` | all | Explicit output bounds; truncation is always reported with `truncated: true` and `truncationReason`. |
+
+### Example
+
+Instead of reading an entire 300-line file, retrieve just the function you need:
+
+```json
+{
+  "symbol": "Customer_buy_trigger",
+  "includeCallers": true,
+  "maxCallers": 5
+}
+```
+
+Example response shape:
+
+```json
+{
+  "mode": "symbol",
+  "matches": [
+    {
+      "id": "src/customer/purchase.ts#Customer_buy_trigger",
+      "symbol": "Customer_buy_trigger",
+      "kind": "function",
+      "filePath": "src/customer/purchase.ts",
+      "language": "typescript",
+      "exported": true,
+      "startLine": 42,
+      "endLine": 58,
+      "totalLines": 17,
+      "matchType": "exact",
+      "confidence": "exact",
+      "truncated": false,
+      "source": "42 | export async function Customer_buy_trigger(...) {\n...",
+      "callers": [
+        { "sourceId": "src/api/checkout.ts#handleBuy", "type": "CALLS", "line": 19, "confidence": "exact" }
+      ]
+    }
+  ],
+  "truncated": false
+}
+```
+
+### Supported Extraction Types & Accuracy
+
+| Language | Extensions | Tested Boundary Extraction |
+| :--- | :--- | :--- |
+| TypeScript / TSX | `.ts`, `.tsx` | Functions (sync/async/generator), arrow functions, function expressions, classes, methods, constructors, nested functions, interfaces, type aliases, `export` wrappers |
+| JavaScript / JSX | `.js`, `.jsx` | Same as TypeScript (where valid JS syntax) |
+| Python | `.py` | Functions (sync/async), classes, methods (`parentSymbol`), `@decorator` wrappers |
+| Rust | `.rs` | Functions, structs, traits, enums, type aliases, `impl` methods (`parentSymbol`), contiguous `#[attribute]` items |
+| Go | `.go` | Functions, receiver methods (`parentSymbol`), single-spec `type` declarations |
+| Java | `.java` | Classes, interfaces, enums, records, methods, constructors (`parentSymbol`) |
+| C / C++ | `.c`, `.h`, `.cpp`, `.hpp` | Functions, structs/classes with bodies, qualified C++ methods |
+
+### Security & Limitations
+
+- All file reads are confined to the repository root (`resolveInside`), reject symlinks, respect `.gitignore` and default ignores, enforce the 1 MB scanner limit, and block sensitive paths (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa`, `id_ed25519`, `.ssh/`, `.aws/`, `credentials*`).
+- `text` mode searches indexed supported source files only — it never scans arbitrary dotfiles or files outside the repository.
+- Static AST only: dynamically generated names, preprocessor macros, and runtime reflection are not expanded.
+- Multi-declarator variable statements (e.g. `export const a = () => {}, b = () => {}`) extract the individual declarator rather than the sibling declarations.
 
 ---
 
@@ -296,6 +396,7 @@ npx tsx benchmarks/vs-grep.ts
 - [x] **Git Co-Change Risk (`get_git_risk`)** — Mine `git log` history to find files that always change together even without an AST edge.
 - [x] **`get_file_skeleton` & `get_callees`** — Signature-only file outlines and outbound dependency traversal.
 - [x] **`diff_impact` & Staleness Guard** — Blast radius of uncommitted `git diff` changes and automatic incremental refresh on query.
+- [x] **Syntax-Aware Source Retrieval (`get_symbol_source`)** — Retrieve exact Tree-sitter symbol implementations, contextual text hits, or line ranges without reading entire files.
 - [ ] **Watch Mode** — Live background file watcher for automatic incremental indexing.
 
 ---

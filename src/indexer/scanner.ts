@@ -7,13 +7,49 @@ import type { Ignore } from "ignore";
 const require = createRequire(import.meta.url);
 const createIgnore = require("ignore") as () => Ignore;
 
-const DEFAULT_IGNORES = ["node_modules", ".git", ".callradius", "dist", "build"];
-const SUPPORTED_EXTS = new Set([
+export const DEFAULT_IGNORES = ["node_modules", ".git", ".callradius", "dist", "build"];
+export const SUPPORTED_EXTS = new Set([
   ".ts", ".tsx", ".js", ".jsx",
   ".py", ".rs", ".go", ".java",
   ".c", ".h", ".cpp", ".hpp",
 ]);
-const MAX_FILE_BYTES = 1_048_576; // skip files > 1 MB (minified bundles, generated code)
+export const MAX_FILE_BYTES = 1_048_576; // skip files > 1 MB (minified bundles, generated code)
+
+const SENSITIVE_BASENAME_PATTERNS = [
+  /^\.env(\..+)?$/i,
+  /^\.npmrc$/i,
+  /^\.netrc$/i,
+  /^\.pypirc$/i,
+  /^id_(rsa|dsa|ecdsa|ed25519)(\..+)?$/i,
+  /\.(pem|key|p12|pfx|keystore|jks)$/i,
+  /^credentials(\..+)?$/i,
+  /^secrets?(\.(json|ya?ml|toml|ini|txt))?$/i,
+];
+
+const SENSITIVE_SEGMENTS = new Set([".ssh", ".aws", ".gnupg"]);
+
+/** Return true for credential/secret file paths that must never be exposed by source retrieval. */
+export function isSensitivePath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, "/");
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+  for (let i = 0; i < segments.length - 1; i++) {
+    if (SENSITIVE_SEGMENTS.has(segments[i]!.toLowerCase())) return true;
+  }
+  const base = segments[segments.length - 1]!;
+  return SENSITIVE_BASENAME_PATTERNS.some((re) => re.test(base));
+}
+
+export function createIgnoreMatcher(rootDir: string): Ignore {
+  const ig = createIgnore().add(DEFAULT_IGNORES);
+  try {
+    const gitignore = readFileSync(join(rootDir, ".gitignore"), "utf8");
+    ig.add(gitignore);
+  } catch {
+    // No .gitignore present; rely on defaults.
+  }
+  return ig;
+}
 
 export interface ScannedFile {
   absPath: string;
@@ -23,13 +59,7 @@ export interface ScannedFile {
 }
 
 export function scanRepository(rootDir: string): ScannedFile[] {
-  const ig = createIgnore().add(DEFAULT_IGNORES);
-  try {
-    const gitignore = readFileSync(join(rootDir, ".gitignore"), "utf8");
-    ig.add(gitignore);
-  } catch {
-    // No .gitignore present; rely on defaults.
-  }
+  const ig = createIgnoreMatcher(rootDir);
 
   const results: ScannedFile[] = [];
 
