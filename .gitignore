@@ -9,3 +9,5 @@ dist/
 .mcp.json
 .agents/
 .cursor/
+# Other local files
+Notes.txt

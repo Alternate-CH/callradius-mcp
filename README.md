@@ -6,7 +6,7 @@
 
 When an AI coding assistant needs to change a function, it usually runs `grep` and reads 8–10 entire files just to figure out what might break. `callradius-mcp` replaces that guesswork with exact dependency traversal and **token-budgeted context packing**, cutting token usage by **80-90%** while running in milliseconds.
 
-> **Live Interactive Demo:** [Try CallRadius in the browser](https://ais-pre-5o4ola7ilzesynbb7ruh5a-755499576390.asia-southeast1.run.app) — explore the blast-radius graph, context packer, symbol outlines, and repo map right away (no install required).
+> **Live Interactive Demo:** [callradius demo](https://callradius.ai.studio) — explore the blast-radius graph, context packer, symbol outlines, and repo map in your browser (no install required).
 
 ![Benchmarks](assets/Benchmark.png)
 
@@ -26,7 +26,9 @@ When an AI coding assistant needs to change a function, it usually runs `grep` a
 - [`get_symbol_source` Guide](#get_symbol_source-guide)
 - [Supported Languages](#supported-languages)
 - [Troubleshooting & FAQ](#troubleshooting--faq)
+- [Development & Testing](#development--testing)
 - [Roadmap](#roadmap)
+- [Security](#security)
 - [License](#license)
 
 ---
@@ -55,7 +57,7 @@ If you use AI coding assistants (Cline, Cursor, Claude Code, Copilot, or local O
 
 ## Key Features
 
-- **86.8% Fewer Tokens:** Packs only relevant AST code slices instead of whole files.
+- **86.8% Fewer Tokens (self-benchmark; up to 93.4% in real-world test):** Packs only relevant AST code slices instead of whole files.
 - **Zero External Infrastructure:** Runs via Node.js with `web-tree-sitter` (WASM) and `better-sqlite3`—no database server or Docker container required.
 - **Scales to Real Repositories:** Tested on multi-thousand-file TypeScript/JavaScript projects (`3,459+` indexed nodes and `105,800+` call/import edges).
 - **Incremental Re-Indexing:** Tracks SHA-256 file hashes so subsequent `index` or `reindex_repo` runs only re-parse files that actually changed.
@@ -67,9 +69,9 @@ If you use AI coding assistants (Cline, Cursor, Claude Code, Copilot, or local O
 
 ## Benchmark
 
-Measured locally using `npx tsx benchmarks/vs-grep.ts`:
+Measured locally using `npx tsx benchmarks/vs-grep.ts` (counts returned payload tokens only, excluding MCP tool schema overhead):
 
-### 1. Real-World Backend Repo (`Bayshore_6RR_Clean`, 95 files scanned)
+### 1. Real-World TypeScript Backend (`Bayshore_6RR_Clean`, 95 files scanned)
 Target: `src/util/ghost/ghost_history.ts#saveGhostHistory`
 
 | Method | Latency (ms) | Files / Slices Returned | Tokens Returned |
@@ -110,7 +112,7 @@ Target: `src/graph/store.ts#GraphStore`
 ### Install & Build
 
 ```bash
-git clone https://github.com/Alternate-CH/callradius-mcp.git
+git clone [https://github.com/alternate-ch/callradius-mcp.git](https://github.com/alternate-ch/callradius-mcp.git)
 cd callradius-mcp
 npm install
 npm run build
@@ -132,7 +134,7 @@ node dist/cli/index.js index D:\path\to\your\project
 
 This creates `.callradius/index.db` inside that project.
 
-> **Tip:** Add `.callradius/` to your project's `.gitignore` so you don't accidentally commit the local SQLite database. To GIthub
+> **Tip:** Add `.callradius/` to your project's `.gitignore` so you don't accidentally commit the local SQLite database.
 
 ### Query from the Terminal
 
@@ -273,6 +275,9 @@ Unlike `search_symbols` (which only returns symbol names, kinds, file paths, and
 4. `find_callers` / `get_impact` — check where it is used and its blast radius.
 5. `pack_context` — pull in impacted call sites when editing across files.
 
+<details>
+<summary>Full <code>get_symbol_source</code> Reference (Modes, Arguments, Examples & Language Support)</summary>
+
 ### Retrieval Modes
 
 - **`symbol` (default):** Extracts the full declaration matching `symbol` (exact node ID, symbol name, qualified `Class.method`, or partial fallback with `suggestions`). Uses indexed byte boundaries when fresh and falls back to single-file Tree-sitter parsing if a file changed on disk or the DB predates boundary columns.
@@ -354,6 +359,8 @@ Example response shape:
 - `text` mode searches indexed supported source files only — it never scans arbitrary dotfiles or files outside the repository.
 - Static AST only: dynamically generated names, preprocessor macros, and runtime reflection are not expanded.
 - Multi-declarator variable statements (e.g. `export const a = () => {}, b = () => {}`) extract the individual declarator rather than the sibling declarations.
+
+</details>
 
 ---
 
