@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.2.0
+### Added
+- Nested `.gitignore` support, including negation rules, for repository scanning and source retrieval.
+- Barrel re-export indexing and resolution, with improved symbol extraction and incremental re-indexing.
+
+### Security
+- Hardened source and context reads against sensitive/ignored paths, symlink escapes, and oversized files.
+- Expanded IPv6 SSRF protections and applied one timeout across the full redirect chain.
+
+### Fixes
+- Improved MCP refresh coordination and path normalization, parser initialization recovery, and client setup configuration.
+
 ## 1.1.0
 ### Added
 - New `get_symbol_source` MCP tool with three retrieval modes:
