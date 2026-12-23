@@ -28,6 +28,17 @@ export interface GraphEdge {
   confidence?: EdgeConfidence;
 }
 
+export interface BarrelReexport {
+  filePath: string;
+  sourceFile: string;
+  exportedName: string;
+  importedName: string;
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
 export class GraphStore {
   private db: Database.Database;
 
@@ -70,10 +81,23 @@ constructor(dbPath: string) {
         confidence TEXT NOT NULL DEFAULT 'heuristic'
       );
 
+      CREATE TABLE IF NOT EXISTS barrel_reexports (
+        file_path     TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+        source_file   TEXT NOT NULL,
+        exported_name TEXT NOT NULL,
+        imported_name TEXT NOT NULL,
+        PRIMARY KEY (file_path, exported_name, source_file)
+      );
+
+      CREATE TABLE IF NOT EXISTS barrel_reexport_sources (
+        file_path TEXT PRIMARY KEY REFERENCES files(path) ON DELETE CASCADE
+      );
+
       CREATE INDEX IF NOT EXISTS idx_nodes_file ON nodes(file_path);
       CREATE INDEX IF NOT EXISTS idx_nodes_symbol ON nodes(symbol);
       CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_id);
       CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target_id);
+      CREATE INDEX IF NOT EXISTS idx_barrel_reexports_source ON barrel_reexports(source_file);
     `);
 
     const edgeCols = this.db.prepare("PRAGMA table_info(edges)").all() as Array<{ name: string }>;
@@ -115,6 +139,7 @@ constructor(dbPath: string) {
     hash: string,
     nodes: GraphNode[],
     edges: GraphEdge[],
+    reexports: BarrelReexport[] = [],
   ): void {
     const insertFile = this.db.prepare(`
       INSERT INTO files (path, hash, updated_at)
@@ -125,6 +150,10 @@ constructor(dbPath: string) {
     // re-parsed, so they must survive a re-index. Only this file's own nodes are replaced;
     // its outgoing edges go with them via ON DELETE CASCADE on edges.source_id.
     const deleteNodes = this.db.prepare("DELETE FROM nodes WHERE file_path = ?");
+    const deleteReexports = this.db.prepare("DELETE FROM barrel_reexports WHERE file_path = ?");
+    const markReexportsIndexed = this.db.prepare(
+      "INSERT OR IGNORE INTO barrel_reexport_sources (file_path) VALUES (?)"
+    );
     const insertNode = this.db.prepare(`
       INSERT OR IGNORE INTO nodes (
         id, file_path, symbol, kind, line, exported,
@@ -136,9 +165,15 @@ constructor(dbPath: string) {
       INSERT INTO edges (source_id, target_id, type, line, confidence)
       VALUES (?, ?, ?, ?, ?)
     `);
+    const insertReexport = this.db.prepare(`
+      INSERT INTO barrel_reexports (file_path, source_file, exported_name, imported_name)
+      VALUES (?, ?, ?, ?)
+    `);
 
     const tx = this.db.transaction(() => {
       insertFile.run(filePath, hash, Date.now());
+      deleteReexports.run(filePath);
+      markReexportsIndexed.run(filePath);
       deleteNodes.run(filePath);
       for (const n of nodes) {
         insertNode.run(
@@ -158,9 +193,44 @@ constructor(dbPath: string) {
       for (const e of edges) {
         insertEdge.run(e.sourceId, e.targetId, e.type, e.line, e.confidence ?? "heuristic");
       }
+      for (const reexport of reexports) {
+        insertReexport.run(
+          reexport.filePath,
+          reexport.sourceFile,
+          reexport.exportedName,
+          reexport.importedName
+        );
+      }
     });
 
     tx();
+  }
+
+  getBarrelReexports(filePath?: string): BarrelReexport[] {
+    const rows = filePath
+      ? this.db
+          .prepare(
+            `SELECT file_path AS filePath, source_file AS sourceFile,
+                    exported_name AS exportedName, imported_name AS importedName
+             FROM barrel_reexports WHERE file_path = ? ORDER BY exported_name`
+          )
+          .all(filePath)
+      : this.db
+          .prepare(
+            `SELECT file_path AS filePath, source_file AS sourceFile,
+                    exported_name AS exportedName, imported_name AS importedName
+             FROM barrel_reexports ORDER BY file_path, exported_name`
+          )
+          .all();
+    return rows as BarrelReexport[];
+  }
+
+  hasBarrelReexportIndex(filePath: string): boolean {
+    return Boolean(
+      this.db
+        .prepare("SELECT 1 FROM barrel_reexport_sources WHERE file_path = ?")
+        .get(filePath)
+    );
   }
 
   findCallers(
@@ -305,12 +375,12 @@ constructor(dbPath: string) {
                 CASE
                   WHEN id = ? THEN 0
                   WHEN symbol = ? THEN 1
-                  WHEN symbol LIKE ? THEN 2
+                  WHEN symbol LIKE ? ESCAPE '\\' THEN 2
                   ELSE 3
                 END AS matchRank
          FROM nodes
          WHERE kind != 'file'
-           AND (id = ? OR symbol = ? OR symbol LIKE ? OR symbol LIKE ? OR id LIKE ?)
+           AND (id = ? OR symbol = ? OR symbol LIKE ? ESCAPE '\\' OR symbol LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\')
            ${fileClause}
          ORDER BY matchRank ASC, exported DESC, line ASC
          LIMIT ?`
@@ -318,12 +388,12 @@ constructor(dbPath: string) {
       .all(
         query,
         query,
-        `%.${query}`,
+        `%.${escapeLike(query)}`,
         query,
         query,
-        `%.${query}`,
-        `%${query}%`,
-        `%${query}%`,
+        `%.${escapeLike(query)}`,
+        `%${escapeLike(query)}%`,
+        `%${escapeLike(query)}%`,
         ...(options.filePath ? [options.filePath] : []),
         limit
       ) as Array<{
@@ -365,11 +435,11 @@ constructor(dbPath: string) {
       .prepare(
         `SELECT id, file_path AS filePath, symbol, kind, line
          FROM nodes
-         WHERE symbol LIKE ? OR id LIKE ?
+         WHERE symbol LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\'
          ORDER BY exported DESC, line ASC
          LIMIT ?`
       )
-      .all(`%${query}%`, `%${query}%`, limit) as Array<{
+      .all(`%${escapeLike(query)}%`, `%${escapeLike(query)}%`, limit) as Array<{
       id: string;
       filePath: string;
       symbol: string;

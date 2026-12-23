@@ -1,11 +1,10 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
-import { relative, resolve, sep } from "node:path";
-import type { Ignore } from "ignore";
+import { resolve } from "node:path";
 import type { EdgeConfidence, EdgeType, GraphNode, GraphStore, NodeKind } from "./store.js";
-import { resolveInside } from "../util/paths.js";
+import { resolveInsideWithRel } from "../util/paths.js";
 import {
-  createIgnoreMatcher,
+  createRepoIgnorePredicate,
   isSensitivePath,
   MAX_FILE_BYTES,
   SUPPORTED_EXTS,
@@ -209,16 +208,16 @@ type FileValidationResult =
 function readValidatedRepoFile(
   repoRoot: string,
   rawRelPath: string,
-  ignoreMatcher: Ignore
+  isIgnored: (relPath: string, isDir?: boolean) => boolean
 ): FileValidationResult {
   const relPath = normalizeRelPath(rawRelPath);
   if (!relPath || relPath.includes("\0")) {
     return { ok: false, error: `Invalid file path: "${rawRelPath}"` };
   }
 
-  // Confine path to repository root BEFORE calling ignoreMatcher (the `ignore` package throws on `../` paths).
-  const realPath = resolveInside(repoRoot, relPath);
-  if (!realPath) {
+  // Resolve the canonical path before checking ignore rules to avoid traversal inputs.
+  const resolved = resolveInsideWithRel(repoRoot, relPath);
+  if (!resolved) {
     // Still distinguish symlink escapes cleanly when the lexical path exists inside repoRoot
     const candidateAbs = resolve(repoRoot, relPath);
     try {
@@ -251,12 +250,11 @@ function readValidatedRepoFile(
     return { ok: false, error: `File not found or unreadable: "${relPath}"` };
   }
 
-  // Check canonical relative path against sensitive and ignore rules
-  const canonicalRel = normalizeRelPath(relative(resolve(repoRoot), realPath).split(sep).join("/"));
+  const { realPath, canonicalRel } = resolved;
   if (isSensitivePath(relPath) || isSensitivePath(canonicalRel)) {
     return { ok: false, error: `Access denied for sensitive file path: "${relPath}"` };
   }
-  if (ignoreMatcher.ignores(canonicalRel)) {
+  if (isIgnored(canonicalRel)) {
     return { ok: false, error: `Access denied for ignored path: "${relPath}"` };
   }
 
@@ -315,7 +313,7 @@ async function retrieveSymbolMode(
   repoRoot: string,
   store: GraphStore,
   options: GetSymbolSourceOptions,
-  ignoreMatcher: Ignore
+  isIgnored: (relPath: string, isDir?: boolean) => boolean
 ): Promise<GetSymbolSourceResult> {
   const symbolQuery = (options.symbol ?? options.query ?? "").trim();
   if (!symbolQuery) {
@@ -346,12 +344,8 @@ async function retrieveSymbolMode(
   const partialNodes = indexedNodes.filter((n) => n.matchRank === 3);
 
   const candidateFiles = new Set<string>();
-  if (fileFilter) {
-    candidateFiles.add(fileFilter);
-  }
-  for (const n of primaryNodes) {
-    candidateFiles.add(n.filePath);
-  }
+  if (fileFilter) candidateFiles.add(fileFilter);
+  for (const n of primaryNodes) candidateFiles.add(n.filePath);
   // If no exact/qualified match, inspect top partial matches as well
   const nodesToResolve = primaryNodes.length > 0 ? primaryNodes : partialNodes;
   if (primaryNodes.length === 0) {
@@ -368,9 +362,20 @@ async function retrieveSymbolMode(
   let globalTruncationReason: string | undefined;
 
   // Map filePath -> validated file to avoid reading the same file twice per request
+  const sortedCandidateFiles = Array.from(candidateFiles).sort((a, b) => {
+    const best = (filePath: string) => {
+      const fileNodes = nodesToResolve.filter((node) => node.filePath === filePath);
+      const minRank = fileNodes.length > 0 ? Math.min(...fileNodes.map((node) => node.matchRank)) : 99;
+      const anyExported = fileNodes.some((node) => node.exported) ? 0 : 1;
+      return { minRank, anyExported };
+    };
+    const bestA = best(a);
+    const bestB = best(b);
+    return bestA.minRank - bestB.minRank || bestA.anyExported - bestB.anyExported || a.localeCompare(b);
+  });
   const loadedFiles = new Map<string, ValidatedFile>();
-  for (const fp of candidateFiles) {
-    const validated = readValidatedRepoFile(repoRoot, fp, ignoreMatcher);
+  for (const fp of sortedCandidateFiles) {
+    const validated = readValidatedRepoFile(repoRoot, fp, isIgnored);
     if (!validated.ok) {
       errors.push(validated.error);
       continue;
@@ -589,7 +594,7 @@ async function retrieveTextMode(
   repoRoot: string,
   store: GraphStore,
   options: GetSymbolSourceOptions,
-  ignoreMatcher: Ignore
+  isIgnored: (relPath: string, isDir?: boolean) => boolean
 ): Promise<GetSymbolSourceResult> {
   const query = options.query ?? options.symbol ?? "";
   if (!query) {
@@ -626,7 +631,7 @@ async function retrieveTextMode(
     }
 
     if (!isSupportedFileExtension(fp)) continue;
-    const validated = readValidatedRepoFile(repoRoot, fp, ignoreMatcher);
+    const validated = readValidatedRepoFile(repoRoot, fp, isIgnored);
     if (!validated.ok) {
       if (options.filePath) errors.push(validated.error);
       continue;
@@ -706,7 +711,7 @@ async function retrieveTextMode(
 function retrieveRangeMode(
   repoRoot: string,
   options: GetSymbolSourceOptions,
-  ignoreMatcher: Ignore
+  isIgnored: (relPath: string, isDir?: boolean) => boolean
 ): GetSymbolSourceResult {
   if (!options.filePath) {
     return {
@@ -737,7 +742,7 @@ function retrieveRangeMode(
     };
   }
 
-  const validated = readValidatedRepoFile(repoRoot, options.filePath, ignoreMatcher);
+  const validated = readValidatedRepoFile(repoRoot, options.filePath, isIgnored);
   if (!validated.ok) {
     return {
       mode: "range",
@@ -800,13 +805,13 @@ export async function getSymbolSource(
   options: GetSymbolSourceOptions
 ): Promise<GetSymbolSourceResult> {
   const mode: RetrievalMode = options.mode ?? "symbol";
-  const ignoreMatcher = createIgnoreMatcher(repoRoot);
+  const isIgnored = createRepoIgnorePredicate(repoRoot);
 
   if (mode === "range") {
-    return retrieveRangeMode(repoRoot, options, ignoreMatcher);
+    return retrieveRangeMode(repoRoot, options, isIgnored);
   }
   if (mode === "text") {
-    return retrieveTextMode(repoRoot, store, options, ignoreMatcher);
+    return retrieveTextMode(repoRoot, store, options, isIgnored);
   }
-  return retrieveSymbolMode(repoRoot, store, options, ignoreMatcher);
+  return retrieveSymbolMode(repoRoot, store, options, isIgnored);
 }

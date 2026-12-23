@@ -6,7 +6,8 @@
 
 When an AI coding assistant needs to change a function, it usually runs `grep` and reads 8–10 entire files just to figure out what might break. `callradius-mcp` replaces that guesswork with exact dependency traversal and **token-budgeted context packing**, cutting token usage by **80-90%** while running in milliseconds.
 
-> **Live Interactive Demo:** [callradius demo](https://callradius.ai.studio) — explore the blast-radius graph, context packer, symbol outlines, and repo map in your browser (no install required).
+> **Live Interactive Demo:** [callradius.ai.studio](https://callradius.ai.studio) — explore the blast-radius graph, context packer, symbol outlines, and repo map in your browser (no install required).
+In there, you can run tests on **ANY** public valid Github repo.
 
 ![Benchmarks](assets/Benchmark.png)
 
@@ -61,7 +62,7 @@ If you use AI coding assistants (Cline, Cursor, Claude Code, Copilot, or local O
 - **Zero External Infrastructure:** Runs via Node.js with `web-tree-sitter` (WASM) and `better-sqlite3`—no database server or Docker container required.
 - **Scales to Real Repositories:** Tested on multi-thousand-file TypeScript/JavaScript projects (`3,459+` indexed nodes and `105,800+` call/import edges).
 - **Incremental Re-Indexing:** Tracks SHA-256 file hashes so subsequent `index` or `reindex_repo` runs only re-parse files that actually changed.
-- **`.gitignore`-Aware:** Automatically skips `node_modules/`, build artifacts, and ignored paths.
+- **`.gitignore`-Aware:** Respects root and nested `.gitignore` rules, including negations, when scanning and retrieving source; always skips `node_modules/` and other ignored paths.
 - **Opt-in Web Search for Local Models (off by default, `--enable-web`):** Includes `search_web` and `fetch_webpage` with selectable engines (`auto`, `github`, `wikipedia`, `duckduckgo`, `searxng`) so offline-capable local models can still look up docs when needed.
 - **Multi-Client Ready:** Includes a `setup` command for Claude, Codex, Antigravity, Cursor, VS Code Copilot, and Gemini CLI.
 

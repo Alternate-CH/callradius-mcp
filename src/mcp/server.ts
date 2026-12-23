@@ -4,7 +4,7 @@ import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
-import { resolve } from "node:path";
+import { posix, resolve } from "node:path";
 import { GraphStore } from "../graph/store.js";
 import { packContext } from "../graph/packer.js";
 import { collectImpact } from "../graph/impact.js";
@@ -45,6 +45,20 @@ function str(value: unknown, maxLen = 500): string {
   return typeof value === "string" ? value.slice(0, maxLen) : "";
 }
 
+function normalizeNodeId(value: unknown): string {
+  const id = str(value).trim();
+  if (!id) return "";
+  const separator = id.indexOf("#");
+  const path = separator < 0 ? id : id.slice(0, separator);
+  const symbol = separator < 0 ? "" : id.slice(separator);
+  return `${path ? posix.normalize(path.replace(/\\/g, "/")) : ""}${symbol}`;
+}
+
+function normalizeFilePath(value: unknown): string {
+  const path = str(value).trim();
+  return path ? posix.normalize(path.replace(/\\/g, "/")) : "";
+}
+
 function textResult(text: string) {
   return { content: [{ type: "text" as const, text }] };
 }
@@ -73,12 +87,31 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
   const store = new GraphStore(dbPath);
   const FRESHNESS_TTL_MS = 2000;
   let lastIndexedAt = 0;
+  let indexing: ReturnType<typeof indexRepository> | undefined;
 
-  /** Staleness guard: incrementally re-index changed files (throttled) before graph queries. */
+  /** Share one index operation across freshness checks and explicit reindex requests. */
+  function reindex(): ReturnType<typeof indexRepository> {
+    if (indexing) return indexing;
+    const operation = indexRepository(repoRoot, store)
+      .then((stats) => {
+        lastIndexedAt = Date.now();
+        return stats;
+      })
+      .finally(() => {
+        if (indexing === operation) indexing = undefined;
+      });
+    indexing = operation;
+    return operation;
+  }
+
+  /** Staleness guard: wait for any active index operation before graph queries. */
   async function ensureFreshIndex(): Promise<void> {
+    if (indexing) {
+      await indexing;
+      return;
+    }
     if (Date.now() - lastIndexedAt < FRESHNESS_TTL_MS) return;
-    await indexRepository(repoRoot, store);
-    lastIndexedAt = Date.now();
+    await reindex();
   }
 
   const server = new Server(
@@ -334,7 +367,7 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
     try {
       if (name === "find_callers" || name === "get_impact" || name === "pack_context") {
         await ensureFreshIndex();
-        const targetId = str(args?.targetId);
+        const targetId = normalizeNodeId(args?.targetId);
         if (!targetId) return errorResult("Missing required argument: targetId");
 
         if (name === "find_callers") {
@@ -354,7 +387,7 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
 
       if (name === "get_callees") {
         await ensureFreshIndex();
-        const sourceId = str(args?.sourceId);
+        const sourceId = normalizeNodeId(args?.sourceId);
         if (!sourceId) return errorResult("Missing required argument: sourceId");
         return textResult(JSON.stringify(store.findCallees(sourceId), null, 2));
       }
@@ -391,7 +424,7 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
 
       if (name === "get_file_skeleton") {
         await ensureFreshIndex();
-        const filePath = str(args?.filePath);
+        const filePath = normalizeFilePath(args?.filePath);
         if (!filePath) return errorResult("Missing required argument: filePath");
         return textResult(JSON.stringify(store.getFileSkeleton(filePath), null, 2));
       }
@@ -426,8 +459,7 @@ export async function startMcpServer(repoRoot: string, options: McpServerOptions
       }
 
       if (name === "reindex_repo") {
-        const stats = await indexRepository(repoRoot, store);
-        lastIndexedAt = Date.now();
+        const stats = await reindex();
         return textResult(`Indexed ${stats.indexed} files (skipped ${stats.skipped} unchanged).`);
       }
 

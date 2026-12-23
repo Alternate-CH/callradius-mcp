@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { GraphStore } from "../src/graph/store.js";
 import { indexRepository } from "../src/indexer/parser.js";
 import { getSymbolSource } from "../src/graph/source-retrieval.js";
-import { isSensitivePath } from "../src/indexer/scanner.js";
+import { isSensitivePath, scanRepository } from "../src/indexer/scanner.js";
 
 const tempDirs: string[] = [];
 
@@ -30,6 +30,34 @@ afterEach(() => {
 });
 
 describe("getSymbolSource — symbol extraction (TypeScript & JS)", () => {
+  it("applies nested .gitignore rules during indexing and source retrieval", async () => {
+    const repo = makeTempRepo();
+    mkdirSync(join(repo, "src", "private-dir"), { recursive: true });
+    writeFileSync(join(repo, ".gitignore"), "root-secret.ts\nsrc/*.ts\nblocked-dir/\nsrc/private-dir/\n");
+    writeFileSync(join(repo, "root-secret.ts"), `export function rootSecret() {}\n`);
+    writeFileSync(join(repo, "src", ".gitignore"), "private.ts\n!public.ts\n");
+    writeFileSync(join(repo, "src", "private.ts"), `export function privateFn() {}\n`);
+    writeFileSync(join(repo, "src", "public.ts"), `export function publicFn() {}\n`);
+    writeFileSync(join(repo, "src", "private-dir", ".gitignore"), "!secret.ts\n");
+    writeFileSync(join(repo, "src", "private-dir", "secret.ts"), `export function hiddenFn() {}\n`);
+
+    const scanned = scanRepository(repo).map((file) => file.relPath);
+    expect(scanned).toContain("src/public.ts");
+    expect(scanned).not.toContain("root-secret.ts");
+    expect(scanned).not.toContain("src/private.ts");
+    expect(scanned).not.toContain("src/private-dir/secret.ts");
+
+    const store = new GraphStore(join(repo, ".callradius", "index.db"));
+    const result = await getSymbolSource(repo, store, {
+      mode: "range",
+      filePath: "src/private.ts",
+      startLine: 1,
+      endLine: 1,
+    });
+    expect(result.errors?.[0]).toContain("ignored");
+    store.close();
+  });
+
   it("extracts exact, async, arrow, expression, class, method, constructor, nested, and type declarations", async () => {
     const repo = makeTempRepo();
     const code = [

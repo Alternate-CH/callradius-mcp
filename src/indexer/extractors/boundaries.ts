@@ -11,9 +11,9 @@ export interface SymbolBoundary {
   startLine: number;
   /** 1-based inclusive end line in source file. */
   endLine: number;
-  /** 0-based UTF-8 byte offset start (matches Tree-sitter startIndex / Buffer slicing). */
+  /** 0-based UTF-16 code-unit offset start (matches Tree-sitter startIndex). */
   startByte: number;
-  /** 0-based UTF-8 byte offset end (exclusive). */
+  /** 0-based UTF-16 code-unit offset end (exclusive). */
   endByte: number;
   exported: boolean;
   /** Containing class, struct, impl target, or enclosing function name when nested. */
@@ -134,7 +134,7 @@ function extractTsBoundaries(tree: Parser.Tree, language: string): SymbolBoundar
           node.type === "class_declaration" ||
           node.type === "function_declaration" ||
           node.type === "generator_function_declaration"
-            ? bareName
+            ? symbol
             : parentSymbol;
         for (const child of node.namedChildren) {
           walk(child, nextParent);
@@ -159,7 +159,7 @@ function extractTsBoundaries(tree: Parser.Tree, language: string): SymbolBoundar
           })
         );
         for (const child of node.namedChildren) {
-          walk(child, bareName);
+          walk(child, symbol);
         }
         return;
       }
@@ -188,7 +188,7 @@ function extractTsBoundaries(tree: Parser.Tree, language: string): SymbolBoundar
             language,
           })
         );
-        walk(valueNode, bareName);
+        walk(valueNode, symbol);
         return;
       }
     }
@@ -205,13 +205,14 @@ function extractTsBoundaries(tree: Parser.Tree, language: string): SymbolBoundar
 function extractPythonBoundaries(tree: Parser.Tree): SymbolBoundary[] {
   const results: SymbolBoundary[] = [];
 
-  function walk(node: Parser.SyntaxNode, parentSymbol?: string, inClass = false): void {
+  function walk(node: Parser.SyntaxNode, parentSymbol?: string, classSymbol?: string): void {
     if (node.type === "function_definition" || node.type === "class_definition") {
       const nameNode = node.childForFieldName("name");
       if (nameNode) {
         const bareName = nameNode.text;
         const isClass = node.type === "class_definition";
-        const kind: NodeKind = isClass ? "class" : inClass ? "method" : "function";
+        const kind: NodeKind =
+          isClass ? "class" : classSymbol && parentSymbol === classSymbol ? "method" : "function";
         const spanNode =
           node.parent?.type === "decorated_definition" ? node.parent : node;
         const symbol = parentSymbol ? `${parentSymbol}.${bareName}` : bareName;
@@ -220,20 +221,21 @@ function extractPythonBoundaries(tree: Parser.Tree): SymbolBoundary[] {
             symbol,
             bareName,
             kind,
-            exported: !inClass && !bareName.startsWith("_"),
+            exported: !parentSymbol && !bareName.startsWith("_"),
             parentSymbol,
             language: "python",
           })
         );
+        const qualifiedSymbol = parentSymbol ? `${parentSymbol}.${bareName}` : bareName;
         for (const child of node.namedChildren) {
-          walk(child, bareName, isClass);
+          walk(child, qualifiedSymbol, isClass ? qualifiedSymbol : classSymbol);
         }
         return;
       }
     }
 
     for (const child of node.namedChildren) {
-      walk(child, parentSymbol, inClass);
+      walk(child, parentSymbol, classSymbol);
     }
   }
 

@@ -1,7 +1,7 @@
 import { createRequire } from "node:module";
 import { extname } from "node:path";
 import Parser from "web-tree-sitter";
-import { GraphStore, type GraphNode } from "../graph/store.js";
+import { GraphStore, type BarrelReexport, type GraphNode } from "../graph/store.js";
 import { scanRepository } from "./scanner.js";
 import { extractTypeScriptGraph } from "./extractors/typescript.js";
 import { extractPythonGraph } from "./extractors/python.js";
@@ -30,7 +30,14 @@ const sharedLanguages = new Map<string, Parser.Language>();
 
 async function getSharedParser(): Promise<Parser> {
   if (!sharedParserPromise) {
-    sharedParserPromise = Parser.init().then(() => new Parser());
+    const pending = Parser.init().then(() => new Parser());
+    sharedParserPromise = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (sharedParserPromise === pending) sharedParserPromise = null;
+      throw error;
+    }
   }
   return sharedParserPromise;
 }
@@ -115,22 +122,130 @@ export async function indexRepository(
 
   const files = scanRepository(repoRoot);
   const knownFiles = new Set(files.map((f) => f.relPath));
+  const removedCallerPaths = new Set<string>();
   for (const indexedPath of store.getAllFilePaths()) {
     if (!knownFiles.has(indexedPath)) {
+      for (const caller of store.findCallers(indexedPath)) {
+        const source = store.getNodeById(caller.sourceId);
+        const callerPath = source?.filePath ?? caller.sourceId;
+        if (knownFiles.has(callerPath)) removedCallerPaths.add(callerPath);
+      }
+      for (const node of store.getNodesInFile(indexedPath)) {
+        for (const caller of store.findCallers(node.id)) {
+          const source = store.getNodeById(caller.sourceId);
+          const callerPath = source?.filePath ?? caller.sourceId;
+          if (knownFiles.has(callerPath)) removedCallerPaths.add(callerPath);
+        }
+      }
       store.removeFile(indexedPath);
     }
   }
-  let indexed = 0;
-  let skipped = 0;
+  const tsFiles = files.filter((file) => {
+    const lang = getLanguageConfig(file.relPath)?.lang;
+    return lang === "typescript" || lang === "tsx" || lang === "javascript";
+  });
+  const tsGraphs = new Map<string, { nodes: GraphNode[]; reexports: BarrelReexport[] }>();
+  const tsReexports = new Map<string, BarrelReexport[]>();
+  const needsReexportRefresh = new Set<string>();
 
-  for (const file of files) {
+  for (const file of tsFiles) {
+    const unchanged = store.getFileHash(file.relPath) === file.hash;
+    const hasReexportIndex = store.hasBarrelReexportIndex(file.relPath);
+    if (unchanged && hasReexportIndex) {
+      const graph = {
+        nodes: store.getNodesInFile(file.relPath),
+        reexports: store.getBarrelReexports(file.relPath),
+      };
+      tsGraphs.set(file.relPath, graph);
+      tsReexports.set(file.relPath, graph.reexports);
+      continue;
+    }
+    if (unchanged) needsReexportRefresh.add(file.relPath);
+
+    const config = getLanguageConfig(file.relPath)!;
+    let language = sharedLanguages.get(config.lang);
+    if (!language) {
+      language = await Parser.Language.load(require.resolve(config.wasm));
+      sharedLanguages.set(config.lang, language);
+    }
+    parser.setLanguage(language);
+    const tree = parser.parse(file.content);
+    try {
+      const extracted = extractTypeScriptGraph(file.relPath, tree, knownFiles);
+      tsGraphs.set(file.relPath, { nodes: extracted.nodes, reexports: extracted.reexports });
+      tsReexports.set(file.relPath, extracted.reexports);
+    } finally {
+      tree.delete();
+    }
+  }
+
+  const directExports = new Map<string, Map<string, string>>();
+  for (const [filePath, graph] of tsGraphs) {
+    const exports = new Map<string, string>();
+    for (const node of graph.nodes) {
+      if (node.kind !== "file" && node.exported) exports.set(node.symbol, node.id);
+    }
+    directExports.set(filePath, exports);
+  }
+
+  function resolveExport(filePath: string, exportedName: string, seen = new Set<string>()): string | undefined {
+    const key = `${filePath}#${exportedName}`;
+    if (seen.has(key)) return undefined;
+    seen.add(key);
+
+    const direct = directExports.get(filePath)?.get(exportedName);
+    if (direct) return direct;
+
+    for (const reexport of tsReexports.get(filePath) ?? []) {
+      if (reexport.exportedName !== exportedName && reexport.exportedName !== "*") continue;
+      if (reexport.exportedName === "*" && exportedName === "default") continue;
+      const sourceName = reexport.importedName === "*" ? exportedName : reexport.importedName;
+      if (reexport.sourceFile === filePath) {
+        const local = tsGraphs.get(filePath)?.nodes.find(
+          (node) => node.kind !== "file" && node.symbol === sourceName
+        );
+        if (local) return local.id;
+      }
+      const resolved = resolveExport(reexport.sourceFile, sourceName, new Set(seen));
+      if (resolved) return resolved;
+    }
+    return undefined;
+  }
+
+  const filesByPath = new Map(files.map((file) => [file.relPath, file]));
+  const queue = files.map((file) => file.relPath);
+  const pending = new Set(queue);
+  const forced = new Set<string>(needsReexportRefresh);
+  const indexedPaths = new Set<string>();
+  for (const callerPath of removedCallerPaths) {
+    forced.add(callerPath);
+    if (!pending.has(callerPath)) {
+      pending.add(callerPath);
+      queue.push(callerPath);
+    }
+  }
+
+  function enqueueCallerFiles(targetId: string, changedPath: string): void {
+    for (const caller of store.findCallers(targetId)) {
+      const sourceNode = store.getNodeById(caller.sourceId);
+      const callerPath = sourceNode?.filePath ?? caller.sourceId;
+      if (callerPath === changedPath || !filesByPath.has(callerPath)) continue;
+      forced.add(callerPath);
+      if (pending.has(callerPath)) continue;
+      pending.add(callerPath);
+      queue.push(callerPath);
+    }
+  }
+
+  for (let cursor = 0; cursor < queue.length; cursor++) {
+    const filePath = queue[cursor]!;
+    pending.delete(filePath);
+    const file = filesByPath.get(filePath);
+    if (!file) continue;
     const config = getLanguageConfig(file.relPath);
     if (!config) continue;
 
-    if (store.getFileHash(file.relPath) === file.hash) {
-      skipped++;
-      continue;
-    }
+    if (store.getFileHash(file.relPath) === file.hash && !forced.has(filePath)) continue;
 
     let language = sharedLanguages.get(config.lang);
     if (!language) {
@@ -141,9 +256,16 @@ export async function indexRepository(
     parser.setLanguage(language);
     const tree = parser.parse(file.content);
     try {
+      const oldNodes = store.getNodesInFile(file.relPath);
+      const oldReexports = store.getBarrelReexports(file.relPath);
       const extracted =
         config.lang === "typescript" || config.lang === "tsx" || config.lang === "javascript"
-          ? extractTypeScriptGraph(file.relPath, tree, knownFiles)
+          ? extractTypeScriptGraph(
+              file.relPath,
+              tree,
+              knownFiles,
+              (targetFile, name) => resolveExport(targetFile, name)
+            )
           : config.lang === "python"
           ? extractPythonGraph(file.relPath, tree, knownFiles)
           : extractGenericGraph(file.relPath, tree, LANG_SPECS[config.lang]!);
@@ -151,12 +273,27 @@ export async function indexRepository(
       const boundaries = extractSymbolBoundaries(tree, config.lang);
       attachBoundaryMetadata(extracted.nodes, boundaries, config.lang);
 
-      store.replaceFileGraph(file.relPath, file.hash, extracted.nodes, extracted.edges);
-      indexed++;
+      const newNodeIds = new Set(extracted.nodes.map((node) => node.id));
+      const removedIds = oldNodes.filter((node) => !newNodeIds.has(node.id)).map((node) => node.id);
+      const reexports: BarrelReexport[] =
+        "reexports" in extracted ? (extracted.reexports as BarrelReexport[]) : [];
+      store.replaceFileGraph(file.relPath, file.hash, extracted.nodes, extracted.edges, reexports);
+      indexedPaths.add(file.relPath);
+
+      for (const removedId of removedIds) enqueueCallerFiles(removedId, file.relPath);
+      if (JSON.stringify(oldReexports) !== JSON.stringify(reexports)) {
+        enqueueCallerFiles(file.relPath, file.relPath);
+      }
     } finally {
       tree.delete();
     }
   }
 
-  return { indexed, skipped };
+  const skipped = files.filter(
+    (file) =>
+      getLanguageConfig(file.relPath) !== undefined &&
+      !indexedPaths.has(file.relPath) &&
+      store.getFileHash(file.relPath) === file.hash
+  ).length;
+  return { indexed: indexedPaths.size, skipped };
 }

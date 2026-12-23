@@ -1,7 +1,9 @@
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import type { GraphStore } from "./store.js";
 import { collectImpact } from "./impact.js";
-import { resolveInside } from "../util/paths.js";
+import { resolveInsideWithRel } from "../util/paths.js";
+import { createRepoIgnorePredicate, isSensitivePath, MAX_FILE_BYTES } from "../indexer/scanner.js";
 
 export interface PackOptions {
   maxTokens?: number;
@@ -32,11 +34,26 @@ function parseNodeLocation(nodeId: string): { filePath: string; symbol?: string 
   };
 }
 
-function readSnippet(repoRoot: string, filePath: string, line: number, radius: number): string {
-  const safePath = resolveInside(repoRoot, filePath);
-  if (!safePath) return "// [file unavailable]";
+function readSnippet(
+  repoRoot: string,
+  filePath: string,
+  line: number,
+  radius: number,
+  isIgnored: (relPath: string, isDir?: boolean) => boolean
+): string {
+  const normalized = filePath.replace(/\\/g, "/").replace(/^\.\//, "");
+  const resolved = resolveInsideWithRel(repoRoot, normalized);
+  if (!resolved) return "// [file unavailable]";
+  if (isSensitivePath(normalized) || isSensitivePath(resolved.canonicalRel)) {
+    return "// [file unavailable]";
+  }
+  if (isIgnored(resolved.canonicalRel)) return "// [file unavailable]";
   try {
-    const lines = readFileSync(safePath, "utf8").split(/\r?\n/);
+    const stat = lstatSync(resolve(repoRoot, normalized));
+    if (stat.isSymbolicLink() || !stat.isFile() || stat.size > MAX_FILE_BYTES) {
+      return "// [file unavailable]";
+    }
+    const lines = readFileSync(resolved.realPath, "utf8").split(/\r?\n/);
     const start = Math.max(0, line - 2);
     const end = Math.min(lines.length, line + radius);
     return lines
@@ -60,6 +77,7 @@ export function packContext(
   const maxTokens = options.maxTokens ?? 2000;
   const maxDepth = options.maxDepth ?? 2;
   const radius = options.snippetLines ?? 6;
+  const isIgnored = createRepoIgnorePredicate(repoRoot);
 
   const hits = collectImpact(store, targetId, maxDepth).sort((a, b) => a.depth - b.depth);
   const seen = new Set<string>();
@@ -71,9 +89,12 @@ export function packContext(
   let omitted = 0;
 
   // 1. Pack the target symbol's own implementation first
-  const targetMatches = store
-    .searchSymbols(targetId)
-    .filter((n) => n.id === targetId || n.symbol === targetId);
+  const exactNode = store.getNodeById(targetId);
+  const targetMatches = exactNode
+    ? [exactNode]
+    : store
+        .findNodesForSource(targetId, { limit: 10 })
+        .filter((n) => n.id === targetId || n.symbol === targetId);
 
   for (const target of targetMatches.slice(0, 2)) {
     const { filePath } = parseNodeLocation(target.id);
@@ -81,7 +102,7 @@ export function packContext(
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const snippet = readSnippet(repoRoot, filePath, target.line, Math.max(radius * 2, 16));
+    const snippet = readSnippet(repoRoot, filePath, target.line, Math.max(radius * 2, 16), isIgnored);
     const block =
       `\n## [Target] ${target.id} (${target.kind}, line ${target.line})\n` +
       `\`\`\`\n${snippet}\n\`\`\`\n`;
@@ -104,7 +125,7 @@ export function packContext(
     if (seen.has(dedupeKey)) continue;
     seen.add(dedupeKey);
 
-    const snippet = readSnippet(repoRoot, filePath, hit.line, radius);
+    const snippet = readSnippet(repoRoot, filePath, hit.line, radius, isIgnored);
     const block =
       `\n## ${hit.caller} (hop ${hit.depth}, ${hit.type} -> ${hit.target})\n` +
       `\`\`\`\n${snippet}\n\`\`\`\n`;

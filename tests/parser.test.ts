@@ -76,4 +76,81 @@ describe("indexRepository", () => {
       { id: "src/classes.ts#handler", kind: "function" },
     ]);
   });
+
+  it("indexes TypeScript interfaces, type aliases, and ordinary variables", async () => {
+    const repo = makeTempRepo();
+    writeFileSync(
+      join(repo, "src", "types.ts"),
+      `export interface User { name: string; }\nexport type UserId = string;\nexport const version = 1;\n`
+    );
+    const store = new GraphStore(join(repo, ".callradius", "index.db"));
+
+    await indexRepository(repo, store);
+    expect(store.getFileSkeleton("src/types.ts")).toEqual([
+      { id: "src/types.ts#User", symbol: "User", kind: "interface", line: 1, exported: true },
+      { id: "src/types.ts#UserId", symbol: "UserId", kind: "type", line: 2, exported: true },
+      { id: "src/types.ts#version", symbol: "version", kind: "variable", line: 3, exported: true },
+    ]);
+    store.close();
+  });
+
+  it("resolves default function, class, and anonymous exports through a barrel", async () => {
+    const repo = makeTempRepo();
+    writeFileSync(join(repo, "src", "default-function.ts"), `export default function makeValue() { return 1; }\n`);
+    writeFileSync(join(repo, "src", "default-class.ts"), `export default class Value {}\n`);
+    writeFileSync(join(repo, "src", "default-anonymous.ts"), `export default () => 1;\n`);
+    writeFileSync(
+      join(repo, "src", "index.ts"),
+      `export { default as makeValue } from "./default-function.js";\n` +
+        `export { default as Value } from "./default-class.js";\n` +
+        `export { default as anonymous } from "./default-anonymous.js";\n`
+    );
+    writeFileSync(
+      join(repo, "src", "app.ts"),
+      `import { makeValue } from "./index.js";\n` +
+        `import { Value } from "./index.js";\n` +
+        `import { anonymous } from "./index.js";\n` +
+        `export function boot() { makeValue(); new Value(); anonymous(); }\n`
+    );
+    const store = new GraphStore(join(repo, ".callradius", "index.db"));
+
+    await indexRepository(repo, store);
+    expect(store.findCallees("src/app.ts#boot").map((edge) => edge.targetId)).toEqual(
+      expect.arrayContaining([
+        "src/default-function.ts#makeValue",
+        "src/default-class.ts#Value",
+        "src/default-anonymous.ts#default",
+      ])
+    );
+    store.close();
+  });
+
+  it("qualifies Python methods and keeps nested functions private", async () => {
+    const repo = makeTempRepo();
+    writeFileSync(
+      join(repo, "src", "service.py"),
+      `class Worker:\n    def run(self):\n        def local():\n            return 3\n        self.helper()\n        return local()\n    def helper(self):\n        return 1\n\ndef outer():\n    def nested():\n        return 2\n    return nested()\n`
+    );
+    const store = new GraphStore(join(repo, ".callradius", "index.db"));
+
+    await indexRepository(repo, store);
+    expect(store.getFileSkeleton("src/service.py")).toEqual([
+      { id: "src/service.py#Worker", symbol: "Worker", kind: "class", line: 1, exported: true },
+      { id: "src/service.py#Worker.run", symbol: "Worker.run", kind: "method", line: 2, exported: false },
+      { id: "src/service.py#Worker.run.local", symbol: "Worker.run.local", kind: "function", line: 3, exported: false },
+      { id: "src/service.py#Worker.helper", symbol: "Worker.helper", kind: "method", line: 7, exported: false },
+      { id: "src/service.py#outer", symbol: "outer", kind: "function", line: 10, exported: true },
+      { id: "src/service.py#outer.nested", symbol: "outer.nested", kind: "function", line: 11, exported: false },
+    ]);
+    expect(store.findCallees("src/service.py#Worker.run")).toContainEqual(
+      expect.objectContaining({ targetId: "src/service.py#Worker.helper", confidence: "exact" })
+    );
+    expect(store.findCallees("src/service.py#Worker.run")).toContainEqual(
+      expect.objectContaining({ targetId: "src/service.py#Worker.run.local", confidence: "exact" })
+    );
+    expect(store.findCallees("src/service.py#outer")).toContainEqual(
+      expect.objectContaining({ targetId: "src/service.py#outer.nested", confidence: "exact" })
+    );
+    store.close();
+  });
 });

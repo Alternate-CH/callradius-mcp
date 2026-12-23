@@ -57,6 +57,26 @@ describe("collectImpact", () => {
 });
 
 describe("GraphStore search queries", () => {
+  it("treats SQL LIKE wildcard characters in symbol queries literally", () => {
+    const store = createTestStore();
+    store.replaceFileGraph(
+      "src/symbols.ts",
+      "h1",
+      [
+        { id: "src/symbols.ts#percent%name", filePath: "src/symbols.ts", symbol: "percent%name", kind: "function", line: 1, exported: true },
+        { id: "src/symbols.ts#under_score", filePath: "src/symbols.ts", symbol: "under_score", kind: "function", line: 2, exported: true },
+        { id: "src/symbols.ts#back\\slash", filePath: "src/symbols.ts", symbol: "back\\slash", kind: "function", line: 3, exported: true },
+        { id: "src/symbols.ts#plain", filePath: "src/symbols.ts", symbol: "plain", kind: "function", line: 4, exported: true },
+      ],
+      []
+    );
+
+    expect(store.searchSymbols("%").map((node) => node.symbol)).toEqual(["percent%name"]);
+    expect(store.findNodesForSource("_").map((node) => node.symbol)).toEqual(["under_score"]);
+    expect(store.searchSymbols("\\").map((node) => node.symbol)).toEqual(["back\\slash"]);
+    store.close();
+  });
+
   it("searches symbols and IDs with exported results first and respects the limit", () => {
     const store = createTestStore();
     store.replaceFileGraph(

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 
@@ -36,7 +37,7 @@ export function setupClient(
   options: SetupOptions = {}
 ): string {
   const absRepo = resolve(repoRoot);
-  const serverEntry = resolve(absRepo, "dist", "cli", "index.js");
+  const serverEntry = fileURLToPath(new URL("./index.js", import.meta.url));
   // Use absolute node path so GUI apps (Antigravity/Claude Desktop) never fail on PATH
   const nodeBin = process.execPath;
   const args = [serverEntry, "serve", "--cwd", absRepo];
@@ -46,13 +47,43 @@ export function setupClient(
     const tomlPath = resolve(homedir(), ".codex", "config.toml");
     mkdirSync(dirname(tomlPath), { recursive: true });
     const current = existsSync(tomlPath) ? readFileSync(tomlPath, "utf8") : "";
-    if (!current.includes("[mcp_servers.callradius]")) {
-      const block =
-        `\n[mcp_servers.callradius]\n` +
-        `command = ${JSON.stringify(nodeBin)}\n` +
-        `args = ${JSON.stringify(args)}\n`;
-      writeFileSync(tomlPath, current + block, "utf8");
+    const newline = current.includes("\r\n") ? "\r\n" : "\n";
+    const lines = current.split(/\r?\n/);
+    const sectionStart = lines.findIndex((line) =>
+      /^\s*\[mcp_servers\.callradius\]\s*(?:#.*)?$/.test(line)
+    );
+    const sectionHeader = /^\s*\[+[^\]]+\]+\s*(?:#.*)?$/;
+    const entries: Record<string, string> = {
+      command: JSON.stringify(nodeBin),
+      args: JSON.stringify(args),
+    };
+
+    if (sectionStart < 0) {
+      const separator = current.length === 0 ? "" : current.endsWith(newline) ? newline : `${newline}${newline}`;
+      writeFileSync(
+        tomlPath,
+        `${current}${separator}[mcp_servers.callradius]${newline}` +
+          `command = ${entries.command}${newline}args = ${entries.args}${newline}`,
+        "utf8"
+      );
+      return tomlPath;
     }
+
+    let sectionEnd = lines.findIndex((line, index) => index > sectionStart && sectionHeader.test(line));
+    if (sectionEnd < 0) sectionEnd = lines.length;
+    const found = new Set<string>();
+    for (let index = sectionStart + 1; index < sectionEnd; index += 1) {
+      const match = lines[index]?.match(/^(\s*)(command|args)(\s*=\s*).*$/);
+      if (!match) continue;
+      const key = match[2]!;
+      lines[index] = `${match[1]}${key}${match[3]}${entries[key]}`;
+      found.add(key);
+    }
+    const missing = (["command", "args"] as const)
+      .filter((key) => !found.has(key))
+      .map((key) => `${key} = ${entries[key]}`);
+    lines.splice(sectionEnd, 0, ...missing);
+    writeFileSync(tomlPath, lines.join(newline), "utf8");
     return tomlPath;
   }
 

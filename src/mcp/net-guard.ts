@@ -32,8 +32,9 @@ const V4_RANGES: Array<[string, number]> = [
 ];
 
 const V6_RANGES: Array<[string, number]> = [
-  ["::", 128],
-  ["::1", 128],
+  ["::", 96],
+  ["64:ff9b::", 96], // NAT64 well-known prefix (RFC 6052)
+  ["64:ff9b:1::", 48], // NAT64 local-use prefix (RFC 8215)
   ["100::", 64],
   ["2001::", 32], // Teredo
   ["2001:db8::", 32],
@@ -104,7 +105,7 @@ export function assertPublicUrl(rawUrl: string): URL {
   if (parsed.username || parsed.password) {
     throw new Error("Blocked URL with embedded credentials");
   }
-  const host = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  const host = parsed.hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
   if (
     host === "localhost" ||
     host.endsWith(".localhost") ||
@@ -168,7 +169,7 @@ interface RawResponse {
 function requestOnce(
   url: URL,
   headers: Record<string, string>,
-  timeoutMs: number,
+  signal: AbortSignal,
   maxBytes: number
 ): Promise<RawResponse> {
   return new Promise((resolve, reject) => {
@@ -179,7 +180,7 @@ function requestOnce(
         method: "GET",
         headers,
         lookup: guardedLookup,
-        signal: AbortSignal.timeout(timeoutMs),
+        signal,
       },
       (res) => {
         const status = res.statusCode ?? 0;
@@ -227,9 +228,10 @@ export async function guardedFetch(
     ...options.headers,
   };
 
+  const signal = AbortSignal.timeout(timeoutMs);
   let current = assertPublicUrl(rawUrl);
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const res = await requestOnce(current, headers, timeoutMs, maxBytes);
+    const res = await requestOnce(current, headers, signal, maxBytes);
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.location;
       if (!location) throw new Error(`Redirect (${res.status}) missing Location header`);

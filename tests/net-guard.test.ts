@@ -14,6 +14,7 @@ describe("isBlockedAddress", () => {
     "224.0.0.1",
     "::1",
     "::",
+    "::ffff:0:1",
     "fe80::1",
     "fc00::1",
     "fd12:3456::1",
@@ -21,6 +22,8 @@ describe("isBlockedAddress", () => {
     "::ffff:7f00:1",
     "2002:7f00:1::1",
     "::ffff:10.0.0.5",
+    "64:ff9b::a9fe:a9fe",
+    "64:ff9b:1::808:808",
   ])("blocks %s", (ip) => {
     expect(isBlockedAddress(ip)).toBe(true);
   });
@@ -42,6 +45,7 @@ describe("assertPublicUrl", () => {
     "file:///etc/passwd",
     "ftp://example.com/x",
     "http://localhost:8080/",
+    "http://localhost./",
     "http://api.localhost/",
     "http://printer.local/",
     "http://127.0.0.1/",

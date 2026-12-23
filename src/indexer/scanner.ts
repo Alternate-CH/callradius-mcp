@@ -51,6 +51,78 @@ export function createIgnoreMatcher(rootDir: string): Ignore {
   return ig;
 }
 
+interface ScopedIgnore {
+  dirRel: string;
+  matcher: Ignore;
+}
+
+function readGitignore(dirAbs: string): Ignore | null {
+  let content: string;
+  try {
+    content = readFileSync(join(dirAbs, ".gitignore"), "utf8");
+  } catch {
+    return null;
+  }
+  return createIgnore().add(content);
+}
+
+function isIgnoredByChain(relPath: string, isDir: boolean, chain: ScopedIgnore[]): boolean {
+  const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  if (!normalized) return false;
+  const candidate = isDir && !normalized.endsWith("/") ? `${normalized}/` : normalized;
+  let ignored = false;
+
+  for (const scope of chain) {
+    let localPath: string;
+    if (scope.dirRel === "") {
+      localPath = candidate;
+    } else if (candidate.startsWith(`${scope.dirRel}/`)) {
+      localPath = candidate.slice(scope.dirRel.length + 1);
+    } else {
+      continue;
+    }
+    if (!localPath || localPath === "/") continue;
+    const result = scope.matcher.test(localPath);
+    if (result.ignored) ignored = true;
+    else if (result.unignored) ignored = false;
+  }
+
+  return ignored;
+}
+
+/** Build a cached predicate that applies root and nested .gitignore rules. */
+export function createRepoIgnorePredicate(
+  rootDir: string
+): (relPath: string, isDir?: boolean) => boolean {
+  const rootMatcher = createIgnoreMatcher(rootDir);
+  const cache = new Map<string, Ignore | null>([["", rootMatcher]]);
+
+  function getDirMatcher(dirRel: string): Ignore | null {
+    if (cache.has(dirRel)) return cache.get(dirRel) ?? null;
+    const matcher = readGitignore(join(rootDir, dirRel));
+    cache.set(dirRel, matcher);
+    return matcher;
+  }
+
+  return (relPath: string, isDir = false): boolean => {
+    const normalized = relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+    if (!normalized) return false;
+    const parts = normalized.split("/").filter(Boolean);
+    const chain: ScopedIgnore[] = [{ dirRel: "", matcher: rootMatcher }];
+    const ancestorCount = Math.max(0, parts.length - 1);
+    let acc = "";
+
+    for (let i = 0; i < ancestorCount; i++) {
+      acc = acc ? `${acc}/${parts[i]!}` : parts[i]!;
+      if (isIgnoredByChain(acc, true, chain)) return true;
+      const matcher = getDirMatcher(acc);
+      if (matcher) chain.push({ dirRel: acc, matcher });
+    }
+
+    return isIgnoredByChain(normalized, isDir, chain);
+  };
+}
+
 export interface ScannedFile {
   absPath: string;
   relPath: string;
@@ -59,11 +131,9 @@ export interface ScannedFile {
 }
 
 export function scanRepository(rootDir: string): ScannedFile[] {
-  const ig = createIgnoreMatcher(rootDir);
-
   const results: ScannedFile[] = [];
 
-  function walk(dir: string): void {
+  function walk(dir: string, dirRel: string, chain: ScopedIgnore[]): void {
     let entries: string[];
     try {
       entries = readdirSync(dir);
@@ -71,17 +141,23 @@ export function scanRepository(rootDir: string): ScannedFile[] {
       return; // unreadable directory
     }
 
+    let activeChain = chain;
+    if (dirRel !== "") {
+      const matcher = readGitignore(dir);
+      if (matcher) activeChain = [...chain, { dirRel, matcher }];
+    }
+
     for (const entry of entries) {
       const absPath = join(dir, entry);
       const relPath = relative(rootDir, absPath).replace(/\\/g, "/");
-      if (ig.ignores(relPath)) continue;
+      if (isIgnoredByChain(relPath, false, activeChain)) continue;
 
       try {
         const stat = lstatSync(absPath);
         if (stat.isSymbolicLink()) continue; // never follow symlinks (loops, escapes)
         if (stat.isDirectory()) {
-          if (ig.ignores(`${relPath}/`)) continue;
-          walk(absPath);
+          if (isIgnoredByChain(relPath, true, activeChain)) continue;
+          walk(absPath, relPath, activeChain);
           continue;
         }
         if (!stat.isFile() || stat.size > MAX_FILE_BYTES) continue;
@@ -98,6 +174,6 @@ export function scanRepository(rootDir: string): ScannedFile[] {
     }
   }
 
-  walk(rootDir);
+  walk(rootDir, "", [{ dirRel: "", matcher: createIgnoreMatcher(rootDir) }]);
   return results;
 }
