@@ -42,7 +42,7 @@ export function decodeEntities(text: string): string {
 }
 
 function decodeHtml(text: string): string {
-  return decodeEntities(text.replace(/<[^>]+>/g, "")).replace(/\s+/g, " ").trim();
+  return decodeEntities(text.replace(/[<>]/g, "")).replace(/\s+/g, " ").trim();
 }
 
 function extractDdgUrl(rawHref: string): string {
